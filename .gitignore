@@ -1,0 +1,62 @@
+# Visual Studio
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# Build results
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+*.log
+*.tlog
+*.lastbuildstate
+
+# VS caches
+*.VC.db
+*.VC.VC.opendb
+ipch/
+*.opendb
+
+# Compiled binaries
+*.exe
+*.dll
+*.lib
+*.exp
+*.app
+*.pdb
+*.ipdb
+*.iobj
+*.ilk
+*.obj
+*.pch
+
+# Other intermediates
+*.idb
+*.res
+*.rsp
+*.tmp
+*.cache
+*.pch
+
+# Clang/LLVM
+*.dSYM/
+
+# Solution/project user files
+*.VC.db
+*.VC.opendb
+RTT.vcxproj.user
+
+# Local output folders
+RTT/x64/
+x64/
+x86/
+RTT/Debug/
+RTT/Release/
+RTT/*/Debug/
+RTT/*/Release/
+
+# Misc
+Thumbs.db
+Desktop.ini
