@@ -9,8 +9,6 @@
 
 static int Run() {
 	Telemetry::Viewer viewer;
-	// Enable MP4 recording to reduce RAM usage; no external deps.
-	viewer.EnableMp4Recording(L"my_robot_telemetry.mp4", 30);
 
 	std::mt19937 rng(12345);
 	std::uniform_real_distribution<float> noise(-0.5f, 0.5f);
