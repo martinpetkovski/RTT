@@ -60,4 +60,4 @@ If you prefer command line builds:
 - Standard GitHub flow: fork, feature branch, PR.
 
 ## License
-- Add a license of your choice (e.g., MIT) if you plan to open source.
+- Licensed under the Zero-Clause BSD License (0BSD). See `LICENSE` for details.
