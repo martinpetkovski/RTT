@@ -15,20 +15,15 @@
 #include <variant>
 #include <vector>
 
-namespace Gdiplus
-{ // Minimal stub of PointF for compatibility
-	struct PointF
-	{
-		float X;
-		float Y;
-		PointF(float x = 0.f, float y = 0.f) : X(x), Y(y) {}
-	};
-} // namespace Gdiplus
-
 namespace Telemetry
 {
 
 	using Var = std::variant<int, float, std::string>;
+
+	struct Vec2f
+	{
+		float x, y;
+	};
 
 	struct Vec3f
 	{
@@ -49,7 +44,7 @@ namespace Telemetry
 		int									   width = 0;
 		int									   height = 0;
 		std::map<std::string, Var>			   tele;
-		std::map<std::string, Gdiplus::PointF> p2d;
+		std::map<std::string, Vec2f> p2d;
 		std::map<std::string, Vec3f>		   p3d;
 		std::map<std::string, Transform3D>	   t3d;
 		int									   delay_ms = 33;
@@ -62,7 +57,7 @@ namespace Telemetry
 		void EnableMp4Recording(const std::wstring&, int = 30) {}
 		void Capture(const std::map<std::string, Var>&) { /* no-op */ }
 		void Capture(const std::map<std::string, Var>& tele, int /*delay_ms*/,
-			const std::map<std::string, Gdiplus::PointF>& p2 = {}, const std::map<std::string, Vec3f>& p3 = {},
+			const std::map<std::string, Vec2f>& p2 = {}, const std::map<std::string, Vec3f>& p3 = {},
 			const std::map<std::string, Transform3D>& t3 = {})
 		{
 			Frame f;
@@ -72,6 +67,7 @@ namespace Telemetry
 			f.t3d = t3;
 			frames.push_back(f);
 		}
+		void Event(const std::string&, const Vec3f&) {}
 		void Show() { /* disabled */ }
 		void LoadFrames(const std::vector<Frame>& input) { frames = input; }
 		void ClearFrames() { frames.clear(); }
@@ -103,7 +99,7 @@ namespace Telemetry
 #undef UpdateResource
 #endif
 
-// Media Foundation (for optional MP4 recording/reading — no external deps)
+// Media Foundation (for optional MP4 recording/reading â€” no external deps)
 #include <wrl/client.h>
 
 // Media Foundation headers required for MP4 writer/reader functionality
@@ -118,10 +114,10 @@ namespace Telemetry
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "propsys.lib")
 #pragma comment(lib, "ole32.lib")
-#include <thread>
 #include <atomic>
-#include <mutex>
 #include <cwctype>
+#include <mutex>
+#include <thread>
 
 #define _USE_MATH_DEFINES
 #include <algorithm>
@@ -151,8 +147,14 @@ namespace Telemetry
 #define ID_FILE_SAVE 1001
 #define ID_FILE_LOAD 1002
 #define ID_FILE_EXIT 1003
+#define ID_FILE_EXPORT_RANGE 1004
 
 	using Var = std::variant<int, float, std::string>;
+
+	struct Vec2f
+	{
+		float x, y;
+	};
 
 	struct Vec3f
 	{
@@ -166,15 +168,22 @@ namespace Telemetry
 		Vec3f scale;
 	};
 
+	struct EventData
+	{
+		std::string name;
+		Vec3f		color;
+	};
+
 	struct Frame
 	{
 		HBITMAP								   bmp = nullptr;
 		int									   width = 0;
 		int									   height = 0;
 		std::map<std::string, Var>			   tele;
-		std::map<std::string, Gdiplus::PointF> p2d;
+		std::map<std::string, Vec2f> p2d;
 		std::map<std::string, Vec3f>		   p3d;
 		std::map<std::string, Transform3D>	   t3d;
+		std::vector<EventData>				   events;
 		int									   delay_ms = 33;
 	};
 
@@ -255,17 +264,23 @@ namespace Telemetry
 		// Adjust JPEG quality (1-100). Lower quality yields smaller size.
 		void SetJpegQuality(int q) { jpeg_quality = std::clamp(q, 1, 100); }
 
+		void Event(const std::string& name, const Vec3f& color) { pending_events.push_back({ name, color }); }
+
 		void Capture(const std::map<std::string, Var>& tele)
 		{
 			Frame f;
 			CaptureScreen(f);
 			f.tele = tele;
+			f.events = std::move(pending_events);
+			if ((int)f.events.size() > max_events_per_frame)
+				max_events_per_frame = (int)f.events.size();
+			pending_events.clear();
 			HandleVideoWriteAndMaybeDiscard(f);
 			frames.push_back(f);
 		}
 
 		void Capture(const std::map<std::string, Var>& tele, int delay_ms,
-			const std::map<std::string, Gdiplus::PointF>& p2 = {}, const std::map<std::string, Vec3f>& p3 = {},
+			const std::map<std::string, Vec2f>& p2 = {}, const std::map<std::string, Vec3f>& p3 = {},
 			const std::map<std::string, Transform3D>& t3 = {})
 		{
 			Frame f;
@@ -274,6 +289,10 @@ namespace Telemetry
 			f.p2d = p2;
 			f.p3d = p3;
 			f.t3d = t3;
+			f.events = std::move(pending_events);
+			if ((int)f.events.size() > max_events_per_frame)
+				max_events_per_frame = (int)f.events.size();
+			pending_events.clear();
 			f.delay_ms = delay_ms;
 			HandleVideoWriteAndMaybeDiscard(f);
 			frames.push_back(f);
@@ -301,6 +320,7 @@ namespace Telemetry
 			HMENU hFile = CreatePopupMenu();
 			AppendMenuW(hFile, MF_STRING, ID_FILE_SAVE, L"&Save Telemetry...");
 			AppendMenuW(hFile, MF_STRING, ID_FILE_LOAD, L"&Load Telemetry...");
+			AppendMenuW(hFile, MF_STRING, ID_FILE_EXPORT_RANGE, L"&Export Selected Range...");
 			AppendMenuW(hFile, MF_SEPARATOR, 0, NULL);
 			AppendMenuW(hFile, MF_STRING, ID_FILE_EXIT, L"E&xit");
 			AppendMenuW(hMenuBar, MF_POPUP, (UINT_PTR)hFile, L"&File");
@@ -368,11 +388,12 @@ namespace Telemetry
 				if (n)
 					os.write(s.data(), n);
 				};
-			// Magic and version
+			// Header (version 3 adds frame_index_offset; normal telemetry offset = 0)
 			uint32_t magic = 0x594D4C54; // 'TLMY'
-			uint32_t version = 2;		 // Version 2 supports bitmap compression; no embedded video reference
+			uint32_t version = 5;		 // Version 5: Events support
 			w32(magic);
 			w32(version);
+			w64((uint64_t)0); // frame_index_offset = 0 for full export
 			w64((uint64_t)frames.size());
 			// For each frame
 			for (size_t i = 0; i < frames.size(); ++i)
@@ -414,8 +435,8 @@ namespace Telemetry
 				for (const auto& kv : f.p2d)
 				{
 					wstr(kv.first);
-					wf(kv.second.X);
-					wf(kv.second.Y);
+					wf(kv.second.x);
+					wf(kv.second.y);
 				}
 				// p3d
 				w32((uint32_t)f.p3d.size());
@@ -441,6 +462,15 @@ namespace Telemetry
 					wf(t.scale.x);
 					wf(t.scale.y);
 					wf(t.scale.z);
+				}
+				// events
+				w32((uint32_t)f.events.size());
+				for (const auto& e : f.events)
+				{
+					wstr(e.name);
+					wf(e.color.x);
+					wf(e.color.y);
+					wf(e.color.z);
 				}
 				// Optional bitmap (raw BGRA or PNG/JPEG depending on bmp_compression)
 				uint8_t				 hasBmp = 0;
@@ -502,17 +532,18 @@ namespace Telemetry
 				{
 					DeleteObject(srcBmp);
 				}
-				if (!os) { EndProgress(); return false; }
-				if ((i % 25) == 0) { progress_current = (int)i; PumpProgress(); }
+				if (!os)
+				{
+					EndProgress();
+					return false;
+				}
+				if ((i % 25) == 0)
+				{
+					progress_current = (int)i;
+					PumpProgress();
+				}
 			}
-			// Determine target mp4 path beside telemetry file.
-			std::wstring mp4Target = path;
-			size_t		 dot = mp4Target.find_last_of(L'.');
-			if (dot != std::wstring::npos)
-				mp4Target = mp4Target.substr(0, dot) + L".mp4";
-			else
-				mp4Target += L".mp4";
-
+			// Embed MP4 video into the TLM file
 			auto fileSize = [&](const std::wstring& p) -> uint64_t {
 				WIN32_FILE_ATTRIBUTE_DATA fad{};
 				if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad))
@@ -530,73 +561,365 @@ namespace Telemetry
 				needReencode = true;
 			}
 
+			std::wstring sourceVideo = video_path;
+			std::wstring tempReencodePath = L"temp_reencode.mp4";
+			bool		 createdTemp = false;
+
 			if (needReencode)
 			{
 				// Re-encode MP4 from any retained bitmaps (frames with bmp != nullptr)
-				ReencodeVideo(mp4Target);
+				ReencodeVideo(tempReencodePath);
+				sourceVideo = tempReencodePath;
+				createdTemp = true;
 			}
-			else
+
+			// Append video data to TLM
+			uint64_t vidSz = fileSize(sourceVideo);
+			w64(vidSz);
+			if (vidSz > 0)
 			{
-				// Move/rename temp.mp4 to target (overwrite existing)
-				if (!video_path.empty())
+				std::ifstream vin(sourceVideo, std::ios::binary);
+				if (vin)
 				{
-					if (!MoveFileExW(
-						video_path.c_str(), mp4Target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED))
+					// Copy in chunks
+					char buf[8192];
+					while (vin.read(buf, sizeof(buf)))
 					{
-						// Fallback manual copy
-						std::ifstream vin(video_path, std::ios::binary);
-						std::ofstream vout(mp4Target, std::ios::binary);
-						if (vin && vout)
+						os.write(buf, vin.gcount());
+					}
+					if (vin.gcount() > 0)
+					{
+						os.write(buf, vin.gcount());
+					}
+				}
+			}
+
+			if (createdTemp)
+			{
+				DeleteFileW(tempReencodePath.c_str());
+			}
+
+			EndProgress();
+			return true;
+		}
+
+		// Save only a subset of frames [startIdx, endIdx] inclusive to a telemetry file (.tlm).
+		// Video export is intentionally omitted here; this function focuses on telemetry-only export.
+		bool SaveTelemetryRange(const std::wstring& path, size_t startIdx, size_t endIdx, bool includeBitmaps = false)
+		{
+			if (frames.empty() || startIdx >= frames.size())
+				return false;
+			if (endIdx >= frames.size())
+				endIdx = frames.size() - 1;
+			if (startIdx > endIdx)
+				return false;
+			std::ofstream os(path, std::ios::binary);
+			if (!os)
+				return false;
+			BeginProgress(L"Exporting Range", (int)(endIdx - startIdx + 1));
+			auto w32 = [&](uint32_t v) { os.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+			auto w64 = [&](uint64_t v) { os.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+			auto wf = [&](float v) { os.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+			auto w8 = [&](uint8_t v) { os.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+			auto wstr = [&](const std::string& s) {
+				uint32_t n = (uint32_t)s.size();
+				w32(n);
+				if (n)
+					os.write(s.data(), n);
+				};
+			uint32_t magic = 0x594D4C54; // 'TLMY'
+			uint32_t version = 5;		 // unified header; range export sets offset=0 and provides trimmed mp4
+			w32(magic);
+			w32(version);
+			w64((uint64_t)0); // frame_index_offset always 0 when exporting trimmed video subset
+			w64((uint64_t)(endIdx - startIdx + 1));
+			for (size_t i = startIdx, outi = 0; i <= endIdx; ++i, ++outi)
+			{
+				const Frame& f = frames[i];
+				int32_t		 w = f.width, h = f.height;
+				int32_t		 delay = f.delay_ms;
+				os.write(reinterpret_cast<const char*>(&w), sizeof(w));
+				os.write(reinterpret_cast<const char*>(&h), sizeof(h));
+				os.write(reinterpret_cast<const char*>(&delay), sizeof(delay));
+				// tele
+				w32((uint32_t)f.tele.size());
+				for (const auto& kv : f.tele)
+				{
+					wstr(kv.first);
+					const Var& v = kv.second;
+					if (std::holds_alternative<int>(v))
+					{
+						w8((uint8_t)0);
+						int32_t vi = (int32_t)std::get<int>(v);
+						os.write(reinterpret_cast<const char*>(&vi), sizeof(vi));
+					}
+					else if (std::holds_alternative<float>(v))
+					{
+						w8((uint8_t)1);
+						float vf = std::get<float>(v);
+						os.write(reinterpret_cast<const char*>(&vf), sizeof(vf));
+					}
+					else
+					{
+						w8((uint8_t)2);
+						const std::string& s = std::get<std::string>(v);
+						wstr(s);
+					}
+				}
+				// p2d
+				w32((uint32_t)f.p2d.size());
+				for (const auto& kv : f.p2d)
+				{
+					wstr(kv.first);
+					wf(kv.second.x);
+					wf(kv.second.y);
+				}
+				// p3d
+				w32((uint32_t)f.p3d.size());
+				for (const auto& kv : f.p3d)
+				{
+					wstr(kv.first);
+					wf(kv.second.x);
+					wf(kv.second.y);
+					wf(kv.second.z);
+				}
+				// t3d
+				w32((uint32_t)f.t3d.size());
+				for (const auto& kv : f.t3d)
+				{
+					wstr(kv.first);
+					const Transform3D& t = kv.second;
+					wf(t.pos.x);
+					wf(t.pos.y);
+					wf(t.pos.z);
+					wf(t.rot_deg.x);
+					wf(t.rot_deg.y);
+					wf(t.rot_deg.z);
+					wf(t.scale.x);
+					wf(t.scale.y);
+					wf(t.scale.z);
+				}
+				// events
+				w32((uint32_t)f.events.size());
+				for (const auto& e : f.events)
+				{
+					wstr(e.name);
+					wf(e.color.x);
+					wf(e.color.y);
+					wf(e.color.z);
+				}
+				// Optional bitmap
+				uint8_t				 hasBmp = 0;
+				std::vector<uint8_t> pixels;
+				int					 stride = 0;
+				int					 bw = w, bh = h;
+				HBITMAP				 srcBmp = f.bmp;
+				uint8_t				 compressionMethod = (uint8_t)bmp_compression;
+				if (includeBitmaps)
+				{
+					if (!srcBmp && video_mode)
+					{
+						if (!decoded_cache_bmp && reader.Open(video_path) == S_OK)
+						{ /* keep reader open */
+						}
+						HBITMAP	 hbmp = nullptr;
+						int		 rw = 0, rh = 0;
+						uint64_t idx = (uint64_t)i;
+						if (frame_dur_hns == 0)
+							frame_dur_hns = (uint64_t)(10'000'000LL / (video_fps > 0 ? video_fps : 30));
+						if (SUCCEEDED(reader.DecodeFrame(idx, frame_dur_hns, hbmp, rw, rh)))
 						{
-							vout << vin.rdbuf();
+							srcBmp = hbmp;
+							bw = rw;
+							bh = rh;
+						}
+					}
+					if (srcBmp && ExtractBGRA(srcBmp, bw, bh, pixels, stride))
+					{
+						hasBmp = 1;
+						if (bmp_compression != BitmapCompression::RawBGRA)
+						{
+							std::vector<uint8_t> encoded;
+							if (EncodeBitmap(pixels, bw, bh, stride, bmp_compression, jpeg_quality, encoded))
+							{
+								pixels.swap(encoded);
+							}
+							else
+							{
+								compressionMethod = (uint8_t)BitmapCompression::RawBGRA;
+							}
 						}
 					}
 				}
-			}
-			// Update playback path and open reader if file exists
-			if (GetFileAttributesW(mp4Target.c_str()) != INVALID_FILE_ATTRIBUTES)
-			{
-				video_path = mp4Target;
-				reader.Close();
-				if (SUCCEEDED(reader.Open(video_path)))
+				w8(hasBmp);
+				if (hasBmp)
 				{
-					frame_dur_hns = reader.EstimatedFrameDurationHns();
-				}
-				// Now that mp4 is safely persisted, free retained bitmaps to reclaim memory.
-				for (auto& fr : frames)
-				{
-					if (fr.bmp)
+					w8(compressionMethod);
+					int32_t wimg = bw, himg = bh;
+					os.write(reinterpret_cast<const char*>(&wimg), sizeof(wimg));
+					os.write(reinterpret_cast<const char*>(&himg), sizeof(himg));
+					uint32_t sz = (uint32_t)pixels.size();
+					w32(sz);
+					if (sz)
+						os.write(reinterpret_cast<const char*>(pixels.data()), sz);
+					if (includeBitmaps && srcBmp && srcBmp != f.bmp)
 					{
-						DeleteObject(fr.bmp);
-						fr.bmp = nullptr;
+						DeleteObject(srcBmp);
+					}
+				}
+				if (!os)
+				{
+					EndProgress();
+					return false;
+				}
+				if (((outi) % 25) == 0)
+				{
+					progress_current = (int)outi;
+					PumpProgress();
+				}
+			}
+			// Trimmed MP4 export (embedded)
+			std::wstring tempRangeMp4 = L"temp_range.mp4";
+			bool		 wroteVideo = false;
+			if (video_mode && !video_path.empty())
+			{
+				// Determine dimensions from first frame in range (decode if needed)
+				int rw = 0, rh = 0;
+				for (size_t i = startIdx; i <= endIdx; ++i)
+				{
+					if (frames[i].bmp)
+					{
+						rw = frames[i].width;
+						rh = frames[i].height;
+						break;
+					}
+				}
+				HBITMAP tmpFirst = nullptr;
+				int		tmpW = 0, tmpH = 0;
+				if (rw == 0 || rh == 0)
+				{
+					if (frame_dur_hns == 0)
+						frame_dur_hns = reader.EstimatedFrameDurationHns();
+					if (SUCCEEDED(reader.DecodeFrame((uint64_t)startIdx, frame_dur_hns, tmpFirst, tmpW, tmpH))
+						&& tmpFirst)
+					{
+						rw = tmpW;
+						rh = tmpH;
+					}
+				}
+				if (rw > 0 && rh > 0)
+				{
+					MfMp4Writer subsetWriter;
+					if (SUCCEEDED(
+						subsetWriter.Init(tempRangeMp4, rw, rh, video_fps, video_bitrate, ultra_sharp_enabled)))
+					{
+						uint64_t outIdx = 0;
+						for (size_t i = startIdx; i <= endIdx; ++i)
+						{
+							HBITMAP srcBmp = frames[i].bmp;
+							int		w = frames[i].width, h = frames[i].height;
+							HBITMAP decodedBmp = nullptr;
+							int		dw = 0, dh = 0;
+							if (!srcBmp)
+							{
+								if (frame_dur_hns == 0)
+									frame_dur_hns = reader.EstimatedFrameDurationHns();
+								if (SUCCEEDED(reader.DecodeFrame((uint64_t)i, frame_dur_hns, decodedBmp, dw, dh))
+									&& decodedBmp)
+								{
+									srcBmp = decodedBmp;
+									w = dw;
+									h = dh;
+								}
+							}
+							std::vector<uint8_t> px;
+							int					 stride = 0;
+							if (srcBmp && ExtractBGRA(srcBmp, w, h, px, stride))
+							{
+								subsetWriter.WriteFrame(px.data(), stride, w, h, outIdx++);
+							}
+							if (decodedBmp)
+							{
+								DeleteObject(decodedBmp);
+								decodedBmp = nullptr;
+							}
+						}
+						subsetWriter.Finalize();
+						wroteVideo = true;
+					}
+					if (tmpFirst)
+					{
+						DeleteObject(tmpFirst);
+						tmpFirst = nullptr;
 					}
 				}
 			}
-			EndProgress();
-			// After saving, load the newly saved video for immediate playback/preload
-			if (GetFileAttributesW(mp4Target.c_str()) != INVALID_FILE_ATTRIBUTES)
+
+			// Append video data to TLM
+			uint64_t vidSz = 0;
+			if (wroteVideo)
 			{
-				LoadVideo(mp4Target);
+				WIN32_FILE_ATTRIBUTE_DATA fad{};
+				if (GetFileAttributesExW(tempRangeMp4.c_str(), GetFileExInfoStandard, &fad))
+				{
+					ULARGE_INTEGER li;
+					li.LowPart = fad.nFileSizeLow;
+					li.HighPart = fad.nFileSizeHigh;
+					vidSz = li.QuadPart;
+				}
 			}
+			w64(vidSz);
+			if (vidSz > 0)
+			{
+				std::ifstream vin(tempRangeMp4, std::ios::binary);
+				if (vin)
+				{
+					char buf[8192];
+					while (vin.read(buf, sizeof(buf)))
+					{
+						os.write(buf, vin.gcount());
+					}
+					if (vin.gcount() > 0)
+						os.write(buf, vin.gcount());
+				}
+			}
+			if (wroteVideo)
+			{
+				DeleteFileW(tempRangeMp4.c_str());
+			}
+			EndProgress();
 			return true;
 		}
 
 		~Viewer()
 		{
 			StopAsyncWorker();
-			if (hDecodeEvent) { CloseHandle(hDecodeEvent); hDecodeEvent = nullptr; }
-			for (auto& b : preloaded_video_frames) if (b) DeleteObject(b);
+			if (hDecodeEvent)
+			{
+				CloseHandle(hDecodeEvent);
+				hDecodeEvent = nullptr;
+			}
+			for (auto& b : preloaded_video_frames)
+				if (b)
+					DeleteObject(b);
 			preloaded_video_frames.clear();
-			if (async_decoded_bmp) { DeleteObject(async_decoded_bmp); async_decoded_bmp = nullptr; }
+			if (async_decoded_bmp)
+			{
+				DeleteObject(async_decoded_bmp);
+				async_decoded_bmp = nullptr;
+			}
 			// Remove leftover temp.mp4 if it exists and was never renamed (avoid deleting user-loaded video)
 			if (!video_path.empty())
 			{
 				// Heuristic: original temp file name exactly "temp.mp4" or ends with "\temp.mp4"
-				std::wstring lower = video_path; for (auto& ch : lower) ch = (wchar_t)towlower(ch);
+				std::wstring lower = video_path;
+				for (auto& ch : lower)
+					ch = (wchar_t)towlower(ch);
 				if (lower.size() >= 8 && (lower == L"temp.mp4" || lower.rfind(L"\\temp.mp4") == lower.size() - 9))
 				{
 					// Ensure writer finalized so file handle released
-					if (writer_inited) FinalizeVideo();
+					if (writer_inited)
+						FinalizeVideo();
 					DeleteFileW(video_path.c_str());
 				}
 			}
@@ -642,10 +965,33 @@ namespace Telemetry
 					is.read(&s[0], n);
 				return s;
 				};
-			uint32_t magic = r32();
-			uint32_t version = r32();
-			if (magic != 0x594D4C54 || (version != 1 && version != 2)) { EndProgress(); return false; }
-			uint64_t		   nframes = r64();
+			// Support legacy files without header, and v2/v3/v4 with header.
+			uint32_t	   magic = 0;
+			uint32_t	   version = 0;
+			uint64_t	   nframes = 0;
+			uint64_t	   offset = 0;
+			std::streampos startPos = is.tellg();
+			magic = r32();
+			version = r32();
+			if (magic == 0x594D4C54 && (version >= 1 && version <= 5))
+			{
+				if (version >= 3)
+				{
+					offset = r64(); // frame_index_offset stored
+				}
+				nframes = r64();
+			}
+			else
+			{
+				// Legacy: first 8 bytes is frame count (we already consumed 8 of them partially)
+				is.clear();
+				is.seekg(startPos);
+				nframes = r64();
+				magic = 0;
+				version = 0;
+				offset = 0;
+			}
+			frame_index_offset = (size_t)offset;
 			progress_total = (int)nframes; // switch to determinate
 			progress_current = 0;
 			PumpProgress();
@@ -690,7 +1036,7 @@ namespace Telemetry
 				{
 					std::string key = rstr();
 					float		x = rf(), y = rf();
-					f.p2d[key] = Gdiplus::PointF(x, y);
+					f.p2d[key] = Vec2f{ x, y };
 				}
 				// p3d
 				uint32_t p3c = r32();
@@ -716,6 +1062,17 @@ namespace Telemetry
 					t.scale.y = rf();
 					t.scale.z = rf();
 					f.t3d[key] = t;
+				}
+				// events
+				if (version >= 5)
+				{
+					uint32_t ec = r32();
+					for (uint32_t k = 0; k < ec; ++k)
+					{
+						std::string name = rstr();
+						float		r = rf(), g = rf(), b = rf();
+						f.events.push_back({ name, { r, g, b } });
+					}
 				}
 				uint8_t hasBmp = r8();
 				if (hasBmp)
@@ -773,8 +1130,16 @@ namespace Telemetry
 					}
 				}
 				out.push_back(std::move(f));
-				if (!is) { EndProgress(); return false; }
-				if ((i % 50ULL) == 0ULL) { progress_current = (int)i; PumpProgress(); }
+				if (!is)
+				{
+					EndProgress();
+					return false;
+				}
+				if ((i % 50ULL) == 0ULL)
+				{
+					progress_current = (int)i;
+					PumpProgress();
+				}
 			}
 			LoadFrames(out);
 			if (decoded_cache_bmp)
@@ -791,20 +1156,61 @@ namespace Telemetry
 			}
 			frame_cache.clear();
 			// Clear any previous full-video preload frames since telemetry set changed
-			for (auto& b : preloaded_video_frames) if (b) DeleteObject(b);
+			for (auto& b : preloaded_video_frames)
+				if (b)
+					DeleteObject(b);
 			preloaded_video_frames.clear();
 			preloaded_video_w = preloaded_video_h = 0;
 			writer_inited = false;
 			reader.Close(); // recording ended; playback will start if mp4 found
-			// Auto-load matching .mp4 if present (same stem as telemetry file)
-			std::wstring mp4Path = path;
-			size_t		 dot = mp4Path.find_last_of(L'.');
-			if (dot != std::wstring::npos)
+			// Clear selection
+			selection_anchor = (size_t)-1;
+			selection_start = (size_t)-1;
+			selection_end = (size_t)-1;
+
+			// Check for embedded MP4 (Version 4+)
+			bool loadedEmbedded = false;
+			if (version >= 4)
 			{
-				mp4Path = mp4Path.substr(0, dot) + L".mp4";
-				if (GetFileAttributesW(mp4Path.c_str()) != INVALID_FILE_ATTRIBUTES)
+				uint64_t vidSz = r64();
+				if (vidSz > 0)
 				{
-					LoadVideo(mp4Path); // ignore failure silently
+					// Extract to temp file
+					std::wstring  tempVid = L"temp_loaded.mp4";
+					std::ofstream vos(tempVid, std::ios::binary);
+					if (vos)
+					{
+						// Copy from 'is' to 'vos'
+						char	 buf[8192];
+						uint64_t remain = vidSz;
+						while (remain > 0 && is)
+						{
+							uint64_t toRead = std::min<uint64_t>(remain, sizeof(buf));
+							is.read(buf, toRead);
+							vos.write(buf, toRead);
+							remain -= toRead;
+						}
+						vos.close();
+						if (LoadVideo(tempVid))
+						{
+							loadedEmbedded = true;
+						}
+					}
+				}
+			}
+
+			if (!loadedEmbedded)
+			{
+				// Auto-load matching .mp4 if present (same stem as telemetry file)
+				std::wstring mp4Path = path;
+				size_t		 dot = mp4Path.find_last_of(L'.');
+				if (dot != std::wstring::npos)
+				{
+					mp4Path = mp4Path.substr(0, dot) + L".mp4";
+					if (GetFileAttributesW(mp4Path.c_str()) != INVALID_FILE_ATTRIBUTES)
+					{
+						LoadVideo(mp4Path); // ignore failure silently
+					}
 				}
 			}
 			if (video_mode && !decoder_warmed)
@@ -828,7 +1234,9 @@ namespace Telemetry
 				decoded_cache_idx = (size_t)-1;
 			}
 			// Free any existing full preload bitmaps before loading new video
-			for (auto& b : preloaded_video_frames) if (b) DeleteObject(b);
+			for (auto& b : preloaded_video_frames)
+				if (b)
+					DeleteObject(b);
 			preloaded_video_frames.clear();
 			preloaded_video_w = preloaded_video_h = 0;
 			video_path = mp4Path;
@@ -849,7 +1257,8 @@ namespace Telemetry
 				uint64_t fi = 0;
 				for (;; ++fi)
 				{
-					HBITMAP bmp = nullptr; int bw = 0, bh = 0;
+					HBITMAP bmp = nullptr;
+					int		bw = 0, bh = 0;
 					HRESULT hrDec = reader.DecodeFrameSequential(fi, bmp, bw, bh);
 					if (SUCCEEDED(hrDec) && bmp)
 					{
@@ -857,17 +1266,31 @@ namespace Telemetry
 						{
 							decoded_cache_bmp = bmp;
 							decoded_cache_idx = 0;
-							decoded_w = bw; decoded_h = bh;
-							preloaded_video_w = bw; preloaded_video_h = bh;
+							decoded_w = bw;
+							decoded_h = bh;
+							preloaded_video_w = bw;
+							preloaded_video_h = bh;
 						}
 						preloaded_video_frames.push_back(bmp);
 					}
-					else { if (bmp) DeleteObject(bmp); break; }
-					if ((fi % 50ULL) == 0ULL) { progress_total = (int)fi + 1; progress_current = (int)fi; PumpProgress(); }
-					if (fi > 200000) break; // safety cap
+					else
+					{
+						if (bmp)
+							DeleteObject(bmp);
+						break;
+					}
+					if ((fi % 50ULL) == 0ULL)
+					{
+						progress_total = (int)fi + 1;
+						progress_current = (int)fi;
+						PumpProgress();
+					}
+					if (fi > 200000)
+						break; // safety cap
 				}
 				progress_current = (int)preloaded_video_frames.size();
-				progress_total = progress_current; PumpProgress();
+				progress_total = progress_current;
+				PumpProgress();
 			}
 			EndProgress();
 			if (!full_video_preload_enabled && async_mode_enabled)
@@ -878,6 +1301,10 @@ namespace Telemetry
 		}
 
 	private:
+		std::vector<EventData> pending_events;
+		int					   max_events_per_frame = 0;
+		size_t				   max_event_name_length = 0;
+
 		// Minimal inline Media Foundation writer/reader for top-down BGRA frames.
 		static void MFEnsureStarted()
 		{
@@ -977,39 +1404,54 @@ namespace Telemetry
 					Microsoft::WRL::ComPtr<ICodecAPI> codec;
 					if (SUCCEEDED(sw->GetServiceForStream(si, GUID_NULL, IID_PPV_ARGS(&codec))))
 					{
-						VARIANT val; VariantInit(&val);
+						VARIANT val;
+						VariantInit(&val);
 						// Favor Peak Constrained VBR for quality at target size by default
 						if (!ultraSharp)
 						{
-							val.vt = VT_UI4; val.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
+							val.vt = VT_UI4;
+							val.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
 							codec->SetValue(&CODECAPI_AVEncCommonRateControlMode, &val);
-							val.vt = VT_UI4; val.ulVal = avgBitrate;
+							val.vt = VT_UI4;
+							val.ulVal = avgBitrate;
 							codec->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &val);
 							// Cap peak bitrate slightly above mean
-							val.vt = VT_UI4; val.ulVal = (UINT32)(avgBitrate * 12 / 10);
+							val.vt = VT_UI4;
+							val.ulVal = (UINT32)(avgBitrate * 12 / 10);
 							codec->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &val);
 							// Bias towards quality vs speed
-							val.vt = VT_UI4; val.ulVal = 25; // lower is higher quality
+							val.vt = VT_UI4;
+							val.ulVal = 25; // lower is higher quality
 							codec->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &val);
 						}
 						else
 						{
-							val.vt = VT_UI4; val.ulVal = eAVEncCommonRateControlMode_Quality;
+							val.vt = VT_UI4;
+							val.ulVal = eAVEncCommonRateControlMode_Quality;
 							codec->SetValue(&CODECAPI_AVEncCommonRateControlMode, &val);
-							val.vt = VT_UI4; val.ulVal = 100;
+							val.vt = VT_UI4;
+							val.ulVal = 100;
 							codec->SetValue(&CODECAPI_AVEncCommonQuality, &val);
 						}
 						// Enable CABAC entropy coding
-						val.vt = VT_BOOL; val.boolVal = VARIANT_TRUE;
+						val.vt = VT_BOOL;
+						val.boolVal = VARIANT_TRUE;
 						codec->SetValue(&CODECAPI_AVEncH264CABACEnable, &val);
 						// Longer GOP helps compression (trade-off with random access)
-						val.vt = VT_UI4; val.ulVal = 120; // ~4s at 30fps
+						val.vt = VT_UI4;
+						val.ulVal = 120; // ~4s at 30fps
 						codec->SetValue(&CODECAPI_AVEncMPVGOPSize, &val);
 						// Encourage B-frames and a few reference frames where supported
-						val.vt = VT_UI4; val.ulVal = 2; codec->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &val);
-						val.vt = VT_UI4; val.ulVal = 4; codec->SetValue(&CODECAPI_AVEncH264MaxNumRefFrame, &val);
+						val.vt = VT_UI4;
+						val.ulVal = 2;
+						codec->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &val);
+						val.vt = VT_UI4;
+						val.ulVal = 4;
+						codec->SetValue(&CODECAPI_AVEncH264MaxNumRefFrame, &val);
 						// Set H.264 level if accepted (helps encoders pick better toolsets)
-						val.vt = VT_UI4; val.ulVal = eAVEncH264VLevel4_1; codec->SetValue(&CODECAPI_AVEncH264VLevel, &val);
+						val.vt = VT_UI4;
+						val.ulVal = eAVEncH264VLevel4_1;
+						codec->SetValue(&CODECAPI_AVEncH264VLevel, &val);
 						VariantClear(&val);
 					}
 				}
@@ -1089,17 +1531,25 @@ namespace Telemetry
 			HRESULT OpenHr() const { return open_hr; }
 			HRESULT LastSeekHr() const { return last_seek_hr; }
 			HRESULT LastSeqHr() const { return last_seq_hr; }
-			// New: attempt timestamp seek to jump near desired frame quickly (reduces sequential decode cost on large scrubs).
+			// New: attempt timestamp seek to jump near desired frame quickly (reduces sequential decode cost on large
+			// scrubs).
 			HRESULT SeekToFrame(uint64_t frameIndex)
 			{
-				if (!reader) return E_FAIL;
-				uint64_t dur = EstimatedFrameDurationHns();
-				uint64_t ts = frameIndex * dur;
-				PROPVARIANT var; PropVariantInit(&var); var.vt = VT_I8; var.hVal.QuadPart = (LONGLONG)ts;
+				if (!reader)
+					return E_FAIL;
+				uint64_t	dur = EstimatedFrameDurationHns();
+				uint64_t	ts = frameIndex * dur;
+				PROPVARIANT var;
+				PropVariantInit(&var);
+				var.vt = VT_I8;
+				var.hVal.QuadPart = (LONGLONG)ts;
 				HRESULT hr = reader->SetCurrentPosition(GUID_NULL, var);
 				PropVariantClear(&var);
 				last_seek_hr = hr;
-				if (SUCCEEDED(hr)) { sequentialIndex = frameIndex; }
+				if (SUCCEEDED(hr))
+				{
+					sequentialIndex = frameIndex;
+				}
 				return hr;
 			}
 			HRESULT Open(const std::wstring& path)
@@ -1185,16 +1635,20 @@ namespace Telemetry
 			{
 				// Try seek when jump is large to avoid walking all intermediate samples.
 				const uint64_t LARGE_JUMP = 60; // heuristic threshold (2 seconds at 30fps)
-				if (frameIndex > sequentialIndex && (frameIndex - sequentialIndex) > LARGE_JUMP) {
-					if (SUCCEEDED(SeekToFrame(frameIndex))) {
+				if (frameIndex > sequentialIndex && (frameIndex - sequentialIndex) > LARGE_JUMP)
+				{
+					if (SUCCEEDED(SeekToFrame(frameIndex)))
+					{
 						// After seeking, read the next sample (should correspond or be near target frame).
 						return DecodeFrameSequential(frameIndex, outHbmp, outW, outH);
 					}
 				}
 				// Backward large jump: reopen & seek.
-				if (frameIndex + LARGE_JUMP < sequentialIndex) {
+				if (frameIndex + LARGE_JUMP < sequentialIndex)
+				{
 					// Attempt seek first; if fails, fallback to reopen logic inside DecodeFrameSequential.
-					if (SUCCEEDED(SeekToFrame(frameIndex))) {
+					if (SUCCEEDED(SeekToFrame(frameIndex)))
+					{
 						return DecodeFrameSequential(frameIndex, outHbmp, outW, outH);
 					}
 				}
@@ -1290,11 +1744,9 @@ namespace Telemetry
 		std::vector<Frame>									frames;
 		std::map<std::string, std::vector<double>>			plot_data;
 		std::map<std::string, std::vector<std::string>>		cat_data;
-		std::map<std::string, std::vector<Gdiplus::PointF>> point2d_data;
+		std::map<std::string, std::vector<Vec2f>> point2d_data;
 		std::map<std::string, std::vector<Vec3f>>			point3d_data;
-		std::map<std::string, std::vector<Transform3D>>		transform3d_data;
-
-		struct Range2D
+		std::map<std::string, std::vector<Transform3D>>		transform3d_data;		struct Range2D
 		{
 			float minx, maxx, miny, maxy;
 		};
@@ -1363,6 +1815,29 @@ namespace Telemetry
 		}; // clickable pin icon
 		std::vector<PinHit> pin_hits;
 
+		// Resize hit regions for spatial (2D/3D) panels
+		struct ResizeHit
+		{
+			RECT		rc; // small strip along bottom edge
+			std::string key;
+			bool is3D = false;
+			bool pinned = false;
+			bool isTimelineNumeric = false; // true for timeline numeric graphs
+			bool isTimelineCategorical = false; // true for timeline categorical graphs
+		};
+		std::vector<ResizeHit> resize_hits;
+
+		// Hit regions for spatial panel dragging (exclude margins for accurate panning)
+		struct SpatialHit
+		{
+			RECT		rc; // client coords of the drawable area (inside margins)
+			std::string key;
+			bool is3D = false;
+			int panelSize = 0; // size of the panel (for coordinate conversion)
+			int margin = 0;
+		};
+		std::vector<SpatialHit> spatial_hits;
+
 		struct Quat
 		{
 			double w, x, y, z;
@@ -1415,9 +1890,41 @@ namespace Telemetry
 
 		bool  dragging = false;
 		bool  scrubbing = false;
+		bool  selecting = false; // shift+drag on timeline
 		bool  rmb_panning = false;
 		POINT last_mouse{ 0, 0 };
 		int	  drag_pane = 0; // 1 left, 2 right
+		// Selection state (frame indices, inclusive). (size_t)-1 => none
+		size_t selection_anchor = (size_t)-1;
+		size_t selection_start = (size_t)-1;
+		size_t selection_end = (size_t)-1;
+
+		// Per-key adjustable heights for 2D/3D panels (user resizable). Defaults applied lazily.
+		std::map<std::string, int> panel2d_height; // pixels
+		std::map<std::string, int> panel3d_height; // pixels
+		std::map<std::string, int> timeline_numeric_height; // pixels for timeline numeric graphs
+		std::map<std::string, int> timeline_categorical_height; // pixels for timeline categorical graphs
+		// Pan offsets for 2D/3D spatial panels (in data space units)
+		struct Vec3f_offset { float x, y, z; };
+		std::map<std::string, Vec2f> panel2d_offset;
+		std::map<std::string, Vec3f_offset> panel3d_offset;
+		// Absolute centers for spatial panels in data space (decoupled from current point)
+		std::map<std::string, Vec2f> panel2d_center;
+		std::map<std::string, Vec3f_offset> panel3d_center;
+		// Spatial panel dragging integrated into main drag system
+		std::string spatial_drag_key;
+		bool spatial_drag_is3d = false;
+		int spatial_drag_panel_size = 0;
+		int spatial_drag_margin = 0;
+		bool resizing_panel = false;
+		bool resizing_timeline = false; // true when resizing timeline graph
+		std::string resizing_key;
+		bool resizing_is3D = false;
+		int resize_start_y = 0;
+		int resize_orig_h = 0;
+		bool resizing_pinned = false;
+		// Base offset applied when decoding video frames (for range exports)
+		size_t frame_index_offset = 0;
 		// Infinite scroll/scrub support
 		bool   lock_cursor = false;
 		POINT  anchor_client{ 0, 0 };
@@ -1428,32 +1935,31 @@ namespace Telemetry
 		HCURSOR cursor_arrow = nullptr;
 		HCURSOR cursor_hand = nullptr;
 		HCURSOR cursor_grab = nullptr;
-
-		bool	  playing = false;
+		HCURSOR cursor_sizens = nullptr;		bool	  playing = false;
 		ULONG_PTR gdipToken = 0;
 		bool	  diagnostics_visible = true; // toggled to show/hide overlay HRES diagnostics
 		// Progress & full video preload state
-		HWND progress_hwnd = nullptr;
-		int progress_total = 0; // 0 => indeterminate animation
-		int progress_current = 0;
+		HWND		 progress_hwnd = nullptr;
+		int			 progress_total = 0; // 0 => indeterminate animation
+		int			 progress_current = 0;
 		std::wstring progress_title;
 		// Progress UI runs on its own thread so long-running loads/saves don't starve redraws
-		std::thread progress_thread;
-		std::atomic<bool> progress_thread_running{ false };
-		HANDLE hProgressReady = nullptr;
-		bool full_video_preload_enabled = true; // decode full video on load for hitch-less scrubbing
-		std::vector<HBITMAP> preloaded_video_frames; // fully decoded video frames
-		int preloaded_video_w = 0, preloaded_video_h = 0;
+		std::thread			 progress_thread;
+		std::atomic<bool>	 progress_thread_running{ false };
+		HANDLE				 hProgressReady = nullptr;
+		bool				 full_video_preload_enabled = true; // decode full video on load for hitch-less scrubbing
+		std::vector<HBITMAP> preloaded_video_frames;			// fully decoded video frames
+		int					 preloaded_video_w = 0, preloaded_video_h = 0;
 		// Async decode worker (when not fully preloaded)
-		std::thread decode_worker;
-		std::atomic<bool> decode_worker_running{ false };
+		std::thread			decode_worker;
+		std::atomic<bool>	decode_worker_running{ false };
 		std::atomic<size_t> requested_frame{ 0 };
 		std::atomic<size_t> async_decoded_index{ (size_t)-1 };
-		HBITMAP async_decoded_bmp = nullptr;
-		int async_decoded_w = 0, async_decoded_h = 0;
-		HANDLE hDecodeEvent = nullptr; // manual-reset not needed; auto-reset is fine
-		std::mutex async_mutex; // protects async_decoded_bmp replacement
-		bool async_mode_enabled = true; // can toggle to fall back to old synchronous path
+		HBITMAP				async_decoded_bmp = nullptr;
+		int					async_decoded_w = 0, async_decoded_h = 0;
+		HANDLE				hDecodeEvent = nullptr;	   // manual-reset not needed; auto-reset is fine
+		std::mutex			async_mutex;			   // protects async_decoded_bmp replacement
+		bool				async_mode_enabled = true; // can toggle to fall back to old synchronous path
 
 		// Video backing (Media Foundation)
 		bool		 video_mode = true;		   // always record
@@ -1473,8 +1979,7 @@ namespace Telemetry
 		// Compression settings
 		// Raised default quality: start in UltraQuality mode (higher bitrate + 4K cap + ultra sharp encoder tweaks).
 		// Users can lower via SetVideoQualityPreset if file size becomes a concern.
-		UINT32 video_bitrate =
-			2'000'000; // target ~10x+ reduction; combined with 720p cap for better efficiency
+		UINT32 video_bitrate = 2'000'000; // target ~10x+ reduction; combined with 720p cap for better efficiency
 		BitmapCompression bmp_compression =
 			BitmapCompression::PNG; // default bitmap compression (PNG for size; telemetry will usually exclude bitmaps)
 		int	   jpeg_quality = 85;	// used if JPEG compression selected
@@ -1489,57 +1994,107 @@ namespace Telemetry
 		{
 			if (m == WM_PAINT)
 			{
-				PAINTSTRUCT ps; HDC hdc = BeginPaint(h, &ps); RECT rc; GetClientRect(h, &rc);
-				HBRUSH bg = CreateSolidBrush(RGB(18, 18, 18)); FillRect(hdc, &rc, bg); DeleteObject(bg);
-				SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, RGB(235, 235, 235));
-				LONG_PTR ptr = GetWindowLongPtrW(h, GWLP_USERDATA); auto self = reinterpret_cast<Viewer*>(ptr);
+				PAINTSTRUCT ps;
+				HDC			hdc = BeginPaint(h, &ps);
+				RECT		rc;
+				GetClientRect(h, &rc);
+				HBRUSH bg = CreateSolidBrush(RGB(18, 18, 18));
+				FillRect(hdc, &rc, bg);
+				DeleteObject(bg);
+				SetBkMode(hdc, TRANSPARENT);
+				SetTextColor(hdc, RGB(235, 235, 235));
+				LONG_PTR	 ptr = GetWindowLongPtrW(h, GWLP_USERDATA);
+				auto		 self = reinterpret_cast<Viewer*>(ptr);
 				std::wstring title = self ? self->progress_title : L"Working";
 				TextOutW(hdc, 12, 10, title.c_str(), (int)title.size());
-				int barX = 12, barY = rc.bottom - 32; int barW = rc.right - 24; int barH = 20;
+				int barX = 12, barY = rc.bottom - 32;
+				int barW = rc.right - 24;
+				int barH = 20;
 				Rectangle(hdc, barX, barY, barX + barW, barY + barH);
-				double frac = 0.0; int cur = 0, tot = 0;
-				if (self) { cur = self->progress_current; tot = self->progress_total; }
-				if (tot > 0) frac = std::min(1.0, std::max(0.0, (double)cur / (double)tot)); else frac = (double)(cur % 100) / 100.0;
-				int fillW = (int)(barW * frac);
-				HBRUSH fillBr = CreateSolidBrush(RGB(70, 180, 85)); RECT fill{ barX + 1, barY + 1, barX + 1 + fillW, barY + barH - 1 }; FillRect(hdc, &fill, fillBr); DeleteObject(fillBr);
-				EndPaint(h, &ps); return 0;
+				double frac = 0.0;
+				int	   cur = 0, tot = 0;
+				if (self)
+				{
+					cur = self->progress_current;
+					tot = self->progress_total;
+				}
+				if (tot > 0)
+					frac = std::min(1.0, std::max(0.0, (double)cur / (double)tot));
+				else
+					frac = (double)(cur % 100) / 100.0;
+				int	   fillW = (int)(barW * frac);
+				HBRUSH fillBr = CreateSolidBrush(RGB(70, 180, 85));
+				RECT   fill{ barX + 1, barY + 1, barX + 1 + fillW, barY + barH - 1 };
+				FillRect(hdc, &fill, fillBr);
+				DeleteObject(fillBr);
+				EndPaint(h, &ps);
+				return 0;
 			}
 			return DefWindowProcW(h, m, w, l);
 		}
 		void BeginProgress(const std::wstring& title, int total)
 		{
-			progress_title = title; progress_total = total; progress_current = 0;
-			if (progress_thread_running) return;
+			progress_title = title;
+			progress_total = total;
+			progress_current = 0;
+			if (progress_thread_running)
+				return;
 			progress_thread_running = true;
-			if (!hProgressReady) hProgressReady = CreateEvent(NULL, TRUE, FALSE, NULL);
+			if (!hProgressReady)
+				hProgressReady = CreateEvent(NULL, TRUE, FALSE, NULL);
 			progress_thread = std::thread([this]() {
-				WNDCLASSW wc{}; wc.lpfnWndProc = ProgressWndProc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"TelemetryProgress"; wc.hCursor = LoadCursor(nullptr, IDC_WAIT); wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
-				if (!GetClassInfoW(wc.hInstance, wc.lpszClassName, &wc)) RegisterClassW(&wc);
-				int W = 360, H = 90; int sx = GetSystemMetrics(SM_CXSCREEN); int sy = GetSystemMetrics(SM_CYSCREEN);
-				HWND h = CreateWindowW(wc.lpszClassName, progress_title.c_str(), WS_POPUP | WS_BORDER | WS_VISIBLE, (sx - W) / 2, (sy - H) / 2, W, H, nullptr, nullptr, wc.hInstance, nullptr);
-				progress_hwnd = h; SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)this); ShowWindow(h, SW_SHOW); UpdateWindow(h);
+				WNDCLASSW wc{};
+				wc.lpfnWndProc = ProgressWndProc;
+				wc.hInstance = GetModuleHandleW(nullptr);
+				wc.lpszClassName = L"TelemetryProgress";
+				wc.hCursor = LoadCursor(nullptr, IDC_WAIT);
+				wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+				if (!GetClassInfoW(wc.hInstance, wc.lpszClassName, &wc))
+					RegisterClassW(&wc);
+				int	 W = 360, H = 90;
+				int	 sx = GetSystemMetrics(SM_CXSCREEN);
+				int	 sy = GetSystemMetrics(SM_CYSCREEN);
+				HWND h = CreateWindowW(wc.lpszClassName, progress_title.c_str(), WS_POPUP | WS_BORDER | WS_VISIBLE,
+					(sx - W) / 2, (sy - H) / 2, W, H, nullptr, nullptr, wc.hInstance, nullptr);
+				progress_hwnd = h;
+				SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)this);
+				ShowWindow(h, SW_SHOW);
+				UpdateWindow(h);
 				SetEvent(hProgressReady); // signal window is ready
 				// Periodic invalidation for smooth updates
 				SetTimer(h, 1, 33, nullptr);
-				MSG msg; while (progress_thread_running && GetMessageW(&msg, nullptr, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-				if (IsWindow(h)) DestroyWindow(h);
+				MSG msg;
+				while (progress_thread_running && GetMessageW(&msg, nullptr, 0, 0))
+				{
+					TranslateMessage(&msg);
+					DispatchMessageW(&msg);
+				}
+				if (IsWindow(h))
+					DestroyWindow(h);
 				progress_hwnd = nullptr;
 				});
 			// Wait until window is created so callers can safely update counters
-			if (hProgressReady) { WaitForSingleObject(hProgressReady, 1000); ResetEvent(hProgressReady); }
+			if (hProgressReady)
+			{
+				WaitForSingleObject(hProgressReady, 1000);
+				ResetEvent(hProgressReady);
+			}
 		}
 		void PumpProgress()
 		{
 			// Just poke the progress window; its own thread processes messages and WM_TIMER handles redraw
-			if (progress_hwnd) InvalidateRect(progress_hwnd, nullptr, FALSE);
+			if (progress_hwnd)
+				InvalidateRect(progress_hwnd, nullptr, FALSE);
 		}
 		void EndProgress()
 		{
 			if (progress_thread_running)
 			{
 				progress_thread_running = false;
-				if (progress_hwnd) PostMessageW(progress_hwnd, WM_CLOSE, 0, 0);
-				if (progress_thread.joinable()) progress_thread.join();
+				if (progress_hwnd)
+					PostMessageW(progress_hwnd, WM_CLOSE, 0, 0);
+				if (progress_thread.joinable())
+					progress_thread.join();
 			}
 		}
 
@@ -1550,8 +2105,11 @@ namespace Telemetry
 			if (user32)
 			{
 				using SetProcDpiAwCtx = BOOL(WINAPI*)(HANDLE);
+#pragma warning(push)
+#pragma warning(disable : 4191)
 				auto setCtx =
 					reinterpret_cast<SetProcDpiAwCtx>(GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+#pragma warning(pop)
 				if (setCtx)
 				{
 					if (setCtx((HANDLE)-4))
@@ -1559,10 +2117,13 @@ namespace Telemetry
 				}
 			}
 			HMODULE shcore = LoadLibraryW(L"Shcore.dll");
+#pragma warning(push)
+#pragma warning(disable : 4191)
 			if (shcore)
 			{
 				using SetAw = HRESULT(WINAPI*)(PROCESS_DPI_AWARENESS);
 				auto p = reinterpret_cast<SetAw>(GetProcAddress(shcore, "SetProcessDpiAwareness"));
+#pragma warning(pop)
 				if (p)
 					p(PROCESS_PER_MONITOR_DPI_AWARE);
 				FreeLibrary(shcore);
@@ -1846,39 +2407,58 @@ namespace Telemetry
 
 		void StartAsyncWorker()
 		{
-			if (decode_worker_running || !async_mode_enabled) return;
-			if (!hDecodeEvent) hDecodeEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
+			if (decode_worker_running || !async_mode_enabled)
+				return;
+			if (!hDecodeEvent)
+				hDecodeEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
 			decode_worker_running = true;
 			decode_worker = std::thread([this]() {
 				while (decode_worker_running)
 				{
 					DWORD dw = WaitForSingleObject(hDecodeEvent, INFINITE);
-					if (!decode_worker_running) break;
-					if (!video_mode || full_video_preload_enabled) continue; // nothing to do
+					if (!decode_worker_running)
+						break;
+					if (!video_mode || full_video_preload_enabled)
+						continue; // nothing to do
 					size_t target = requested_frame.load();
 					// Decode target frame sequentially (simple approach). Could add smart seek later.
-					HBITMAP hbmp = nullptr; int w = 0, h = 0;
-					HRESULT hrSeq = reader.DecodeFrameSequential((uint64_t)target, hbmp, w, h);
+					HBITMAP hbmp = nullptr;
+					int		w = 0, h = 0;
+					HRESULT hrSeq = reader.DecodeFrameSequential((uint64_t)(target + frame_index_offset), hbmp, w, h);
 					if (SUCCEEDED(hrSeq) && hbmp)
 					{
 						std::lock_guard<std::mutex> lk(async_mutex);
-						if (async_decoded_bmp && async_decoded_bmp != hbmp) DeleteObject(async_decoded_bmp);
+						if (async_decoded_bmp && async_decoded_bmp != hbmp)
+							DeleteObject(async_decoded_bmp);
 						async_decoded_bmp = hbmp;
-						async_decoded_w = w; async_decoded_h = h; async_decoded_index = target;
-						if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+						async_decoded_w = w;
+						async_decoded_h = h;
+						async_decoded_index = target;
+						if (hwnd)
+							InvalidateRect(hwnd, nullptr, FALSE);
 					}
-					else if (hbmp) { DeleteObject(hbmp); }
+					else if (hbmp)
+					{
+						DeleteObject(hbmp);
+					}
 				}
 				});
 		}
 
 		void StopAsyncWorker()
 		{
-			if (!decode_worker_running) return;
+			if (!decode_worker_running)
+				return;
 			decode_worker_running = false;
-			if (hDecodeEvent) SetEvent(hDecodeEvent);
-			if (decode_worker.joinable()) decode_worker.join();
-			if (async_decoded_bmp) { DeleteObject(async_decoded_bmp); async_decoded_bmp = nullptr; }
+			if (hDecodeEvent)
+				SetEvent(hDecodeEvent);
+			if (decode_worker.joinable())
+				decode_worker.join();
+			if (async_decoded_bmp)
+			{
+				DeleteObject(async_decoded_bmp);
+				async_decoded_bmp = nullptr;
+			}
 			async_decoded_index = (size_t)-1;
 		}
 
@@ -1956,10 +2536,49 @@ namespace Telemetry
 						{
 							self->BuildDatasets();
 							self->current = 0;
+							// Apply reset after loading
+							self->timeline_numeric_height.clear();
+							self->timeline_categorical_height.clear();
+							self->panel2d_height.clear();
+							self->panel3d_height.clear();
+							self->panel2d_offset.clear();
+							self->panel3d_offset.clear();
+							self->panel2d_center.clear();
+							self->panel3d_center.clear();
+							self->spatial_zoom = 1.0;
+							self->rot_yaw = 0.0; self->rot_pitch = 0.0; self->view_q = qIdentity();
+							self->image_fit_done = false;
+							self->ClampTimeline(hWnd);
 							InvalidateRect(hWnd, nullptr, FALSE);
 						}
 						MessageBoxW(hWnd, ok ? L"Telemetry loaded." : L"Failed to load telemetry.", L"Load",
 							ok ? MB_OK | MB_ICONINFORMATION : MB_OK | MB_ICONERROR);
+					}
+					break;
+				}
+				case ID_FILE_EXPORT_RANGE:
+				{
+					if (!self->HasSelection())
+					{
+						MessageBoxW(hWnd,
+							L"No range selected. Hold Shift and drag on the timeline to select a range.",
+							L"Export Range", MB_OK | MB_ICONINFORMATION);
+						break;
+					}
+					size_t s = 0, e = 0;
+					self->GetSelectionRange(s, e);
+					if (s > e || e >= self->frames.size())
+					{
+						MessageBoxW(hWnd, L"Invalid selection range.", L"Export Range", MB_OK | MB_ICONERROR);
+						break;
+					}
+					std::wstring path;
+					if (self->PromptSaveRangeFile(path))
+					{
+						bool ok = self->SaveTelemetryRange(path, s, e, false);
+						MessageBoxW(hWnd,
+							ok ? L"Range exported successfully." : L"Failed to export selected range.",
+							L"Export Range", ok ? MB_OK | MB_ICONINFORMATION : MB_OK | MB_ICONERROR);
 					}
 					break;
 				}
@@ -1980,12 +2599,26 @@ namespace Telemetry
 						SetCursor(self->cursor_grab);
 						return TRUE;
 					}
+					if (self->resizing_panel || self->resizing_timeline)
+					{
+						SetCursor(self->cursor_sizens);
+						return TRUE;
+					}
 					RECT rc{};
 					GetClientRect(hWnd, &rc);
 					int	  left_w = rc.right / 2;
 					POINT pt;
 					GetCursorPos(&pt);
 					ScreenToClient(hWnd, &pt);
+					// Check if hovering over any resize handle
+					for (auto& rh : self->resize_hits)
+					{
+						if (pt.x >= rh.rc.left && pt.x < rh.rc.right && pt.y >= rh.rc.top && pt.y < rh.rc.bottom)
+						{
+							SetCursor(self->cursor_sizens);
+							return TRUE;
+						}
+					}
 					SetCursor(pt.x >= left_w ? self->cursor_hand : self->cursor_arrow);
 					return TRUE;
 				}
@@ -2000,7 +2633,39 @@ namespace Telemetry
 				int	 left_w = rc.right / 2;
 				int	 x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
 				bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-				// First: check pin icons
+				bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+				// First priority: check resize hits (even over other interactions)
+				if (x >= left_w)
+				{
+					for (auto& rh : self->resize_hits)
+					{
+						if (x >= rh.rc.left && x < rh.rc.right && y >= rh.rc.top && y < rh.rc.bottom)
+						{
+							if (rh.isTimelineNumeric || rh.isTimelineCategorical)
+							{
+								self->resizing_timeline = true;
+								self->resizing_key = rh.key;
+								self->resizing_is3D = rh.isTimelineCategorical;
+								self->resize_start_y = y;
+								if (rh.isTimelineNumeric)
+									self->resize_orig_h = self->timeline_numeric_height.count(rh.key) ? self->timeline_numeric_height[rh.key] : 150;
+								else
+									self->resize_orig_h = self->timeline_categorical_height.count(rh.key) ? self->timeline_categorical_height[rh.key] : 150;
+							}
+							else
+							{
+								self->resizing_panel = true;
+								self->resizing_key = rh.key;
+								self->resizing_is3D = rh.is3D;
+								self->resizing_pinned = rh.pinned;
+								self->resize_orig_h = rh.is3D ? self->panel3d_height[rh.key] : self->panel2d_height[rh.key];
+							}
+							SetCapture(hWnd);
+							return 0;
+						}
+					}
+				}
+				// Second: check pin icons
 				for (auto& ph : self->pin_hits)
 				{
 					if (x >= ph.rc.left && x < ph.rc.right && y >= ph.rc.top && y < ph.rc.bottom)
@@ -2011,6 +2676,52 @@ namespace Telemetry
 							self->pinned_keys.insert(ph.key);
 						InvalidateRect(hWnd, nullptr, FALSE);
 						return 0;
+					}
+				}
+				// Third: check spatial panel hit (for panning)
+				if (!shift && !alt && x >= left_w)
+				{
+					for (auto& sh : self->spatial_hits)
+					{
+						if (x >= sh.rc.left && x < sh.rc.right && y >= sh.rc.top && y < sh.rc.bottom)
+						{
+							// Use drag_pane == 3 for spatial panel dragging
+							self->dragging = true;
+							self->drag_pane = 3;
+							self->spatial_drag_key = sh.key;
+							self->spatial_drag_is3d = sh.is3D;
+							self->spatial_drag_panel_size = sh.panelSize;
+							self->spatial_drag_margin = sh.margin;
+							// Ensure centers are initialized so the first drag doesn't pop
+							if (!self->spatial_drag_is3d)
+							{
+								if (self->panel2d_center.find(sh.key) == self->panel2d_center.end())
+								{
+									const auto& vec = self->point2d_data[sh.key];
+									if (!vec.empty())
+										self->panel2d_center[sh.key] = Vec2f{ vec[std::min(self->current, vec.size() - 1)].x,
+											vec[std::min(self->current, vec.size() - 1)].y };
+									else
+										self->panel2d_center[sh.key] = Vec2f{ 0.f, 0.f };
+								}
+							}
+							else
+							{
+								if (self->panel3d_center.find(sh.key) == self->panel3d_center.end())
+								{
+									const auto& vec = self->point3d_data[sh.key];
+									if (!vec.empty())
+										self->panel3d_center[sh.key] = Vec3f_offset{ vec[std::min(self->current, vec.size() - 1)].x,
+											vec[std::min(self->current, vec.size() - 1)].y,
+											vec[std::min(self->current, vec.size() - 1)].z };
+									else
+										self->panel3d_center[sh.key] = Vec3f_offset{ 0.f, 0.f, 0.f };
+								}
+							}
+							self->last_mouse = { x, y };
+							SetCapture(hWnd);
+							return 0;
+						}
 					}
 				}
 				if (alt && x >= left_w)
@@ -2048,16 +2759,34 @@ namespace Telemetry
 					SetCapture(hWnd);
 				}
 				else
-				{ // Right pane: begin scrubbing (cursor must remain visible)
+				{ // Right pane: begin scrubbing or selection (cursor must remain visible)
 					self->drag_pane = 2;
-					self->scrubbing = true;
-					self->scrub_accum = 0.0;
-					self->UpdateScrub(x, rc.right);
 					self->last_mouse = { x, y };
-					if (self->cursor_hidden)
+					if (shift)
 					{
-						ShowCursor(TRUE);
-						self->cursor_hidden = false;
+						self->selecting = true;
+						size_t idx = self->IndexFromTimelineX(x, rc.right);
+						self->selection_anchor = idx;
+						self->selection_start = idx;
+						self->selection_end = idx;
+						// Also scrub to the cursor position when starting selection
+						self->current = idx;
+					}
+					else
+					{
+						// Clear selection on normal left-click
+						self->selection_anchor = (size_t)-1;
+						self->selection_start = (size_t)-1;
+						self->selection_end = (size_t)-1;
+
+						self->scrubbing = true;
+						self->scrub_accum = 0.0;
+						self->UpdateScrub(x, rc.right);
+						if (self->cursor_hidden)
+						{
+							ShowCursor(TRUE);
+							self->cursor_hidden = false;
+						}
 					}
 				}
 				InvalidateRect(hWnd, nullptr, FALSE);
@@ -2070,9 +2799,20 @@ namespace Telemetry
 					self->dragging = false;
 					ReleaseCapture();
 				}
+				if (self->resizing_panel || self->resizing_timeline)
+				{
+					self->resizing_panel = false;
+					self->resizing_timeline = false;
+					ReleaseCapture();
+					InvalidateRect(hWnd, nullptr, FALSE);
+				}
 				if (self->scrubbing)
 				{
 					self->scrubbing = false;
+				}
+				if (self->selecting)
+				{
+					self->selecting = false;
 				}
 				break;
 			}
@@ -2133,17 +2873,82 @@ namespace Telemetry
 			case WM_MOUSEMOVE:
 			{
 				int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+				// Resizing spatial panel or timeline graph takes precedence over other mouse-move behaviors
+				if (self->resizing_panel)
+				{
+					int dy = y - self->resize_start_y;
+					int new_h = std::max(120, std::min(900, self->resize_orig_h + dy));
+					if (self->resizing_is3D)
+						self->panel3d_height[self->resizing_key] = new_h;
+					else
+						self->panel2d_height[self->resizing_key] = new_h;
+					self->ClampTimeline(hWnd); // update scroll bounds with new heights
+					self->last_mouse = { x, y };
+					InvalidateRect(hWnd, nullptr, FALSE);
+					break;
+				}
+				if (self->resizing_timeline)
+				{
+					int dy = y - self->resize_start_y;
+					int new_h = std::max(80, std::min(600, self->resize_orig_h + dy));
+					if (self->resizing_is3D) // using is3D flag to track categorical vs numeric
+						self->timeline_categorical_height[self->resizing_key] = new_h;
+					else
+						self->timeline_numeric_height[self->resizing_key] = new_h;
+					self->ClampTimeline(hWnd); // update scroll bounds with new heights
+					self->last_mouse = { x, y };
+					InvalidateRect(hWnd, nullptr, FALSE);
+					break;
+				}
+
 				// Scrub path: lightweight updates + paint coalescing
 				if (self->scrubbing)
 				{
-					RECT rc{}; GetClientRect(hWnd, &rc);
+					RECT rc{};
+					GetClientRect(hWnd, &rc);
 					self->UpdateScrub(x, rc.right);
 					self->last_mouse = { x, y };
-					static DWORD lastPaintTick = 0; DWORD nowTick = GetTickCount();
-					if (nowTick - lastPaintTick > 15) { InvalidateRect(hWnd, nullptr, FALSE); lastPaintTick = nowTick; }
+					static DWORD lastPaintTick = 0;
+					DWORD		 nowTick = GetTickCount();
+					if (nowTick - lastPaintTick > 15)
+					{
+						InvalidateRect(hWnd, nullptr, FALSE);
+						lastPaintTick = nowTick;
+					}
 					break; // skip further processing while actively scrubbing
 				}
-				// Regular dragging (image or timeline)
+				// Selection path: shift+drag updating selection range
+				if (self->selecting)
+				{
+					RECT rc{};
+					GetClientRect(hWnd, &rc);
+					size_t idx = self->IndexFromTimelineX(x, rc.right);
+					if (self->selection_anchor != (size_t)-1)
+					{
+						if (idx >= self->selection_anchor)
+						{
+							self->selection_start = self->selection_anchor;
+							self->selection_end = idx;
+						}
+						else
+						{
+							self->selection_start = idx;
+							self->selection_end = self->selection_anchor;
+						}
+					}
+					// Also scrub to the cursor position during selection
+					self->current = idx;
+					self->last_mouse = { x, y };
+					static DWORD lastPaintTickSel = 0;
+					DWORD		 nowSel = GetTickCount();
+					if (nowSel - lastPaintTickSel > 15)
+					{
+						InvalidateRect(hWnd, nullptr, FALSE);
+						lastPaintTickSel = nowSel;
+					}
+					break; // selection in progress
+				}
+				// Regular dragging (image, timeline, or spatial panel)
 				if (self->dragging)
 				{
 					int dx = x - self->last_mouse.x, dy = y - self->last_mouse.y;
@@ -2171,6 +2976,45 @@ namespace Telemetry
 						{
 							self->last_mouse = { x, y };
 						}
+					}
+					else if (self->drag_pane == 3)
+					{
+						// Spatial panel panning (2D/3D graphs) with anchored center in data space
+						int drawableSize = std::max(1, self->spatial_drag_panel_size - 2 * self->spatial_drag_margin);
+						if (self->spatial_drag_is3d)
+						{
+							auto& center = self->panel3d_center[self->spatial_drag_key];
+							auto  rfIt = self->range3d.find(self->spatial_drag_key);
+							if (rfIt != self->range3d.end())
+							{
+								const auto& rf = rfIt->second;
+								float wx = (rf.maxx - rf.minx) / (float)std::max(1.0, self->spatial_zoom);
+								float wy = (rf.maxy - rf.miny) / (float)std::max(1.0, self->spatial_zoom);
+								center.x -= (float)dx * wx / (float)drawableSize;
+								center.y += (float)dy * wy / (float)drawableSize; // invert Y
+								// clamp center so window stays within bounds
+								float hx = wx * 0.5f, hy = wy * 0.5f;
+								center.x = std::max(rf.minx + hx, std::min(rf.maxx - hx, center.x));
+								center.y = std::max(rf.miny + hy, std::min(rf.maxy - hy, center.y));
+							}
+						}
+						else
+						{
+							auto& center = self->panel2d_center[self->spatial_drag_key];
+							auto  rfIt = self->range2d.find(self->spatial_drag_key);
+							if (rfIt != self->range2d.end())
+							{
+								const auto& rf = rfIt->second;
+								float wx = (rf.maxx - rf.minx) / (float)std::max(1.0, self->spatial_zoom);
+								float wy = (rf.maxy - rf.miny) / (float)std::max(1.0, self->spatial_zoom);
+								center.x -= (float)dx * wx / (float)drawableSize;
+								center.y += (float)dy * wy / (float)drawableSize; // invert Y
+								float hx = wx * 0.5f, hy = wy * 0.5f;
+								center.x = std::max(rf.minx + hx, std::min(rf.maxx - hx, center.x));
+								center.y = std::max(rf.miny + hy, std::min(rf.maxy - hy, center.y));
+							}
+						}
+						self->last_mouse = { x, y };
 					}
 					InvalidateRect(hWnd, nullptr, FALSE);
 				}
@@ -2220,7 +3064,7 @@ namespace Telemetry
 				GetClientRect(hWnd, &rc);
 				int	 left_w = rc.right / 2;
 				bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-				// IMPORTANT: Do not touch how this works — scroll zooms, Ctrl+scroll scrubs
+				// IMPORTANT: Do not touch how this works â€” scroll zooms, Ctrl+scroll scrubs
 				if (ctrl)
 				{
 					int steps = delta / WHEEL_DELTA;
@@ -2279,6 +3123,40 @@ namespace Telemetry
 					self->diagnostics_visible = !self->diagnostics_visible;
 					InvalidateRect(hWnd, nullptr, FALSE);
 				}
+				else if (wParam == 'R' || wParam == 'r')
+				{
+					// Reset all timeline graph and panel sizes to default
+					self->timeline_numeric_height.clear();
+					self->timeline_categorical_height.clear();
+					self->panel2d_height.clear();
+					self->panel3d_height.clear();
+					self->panel2d_offset.clear();
+					self->panel3d_offset.clear();
+					self->panel2d_center.clear();
+					self->panel3d_center.clear();
+					self->spatial_zoom = 1.0;
+					self->rot_yaw = 0.0; self->rot_pitch = 0.0; self->view_q = qIdentity();
+					self->ClampTimeline(hWnd);
+					// Fit the left video/image to current viewport
+					RECT rcFit{}; GetClientRect(hWnd, &rcFit);
+					int fit_left_w = rcFit.right / 2; int fit_h = rcFit.bottom;
+					if (!self->frames.empty())
+					{
+						auto& fFit = self->frames[self->current];
+						if (fFit.width > 0 && fFit.height > 0)
+						{
+							double zx = (double)fit_left_w / (double)fFit.width;
+							double zy = (double)fit_h / (double)fFit.height;
+							self->image_zoom = std::max(0.01, std::min(zx, zy));
+							double vw0 = fFit.width * self->image_zoom;
+							double vh0 = fFit.height * self->image_zoom;
+							self->img_pos_x = (fit_left_w - vw0) * 0.5;
+							self->img_pos_y = (fit_h - vh0) * 0.5;
+							self->image_fit_done = true; // mark fit applied
+						}
+					}
+					InvalidateRect(hWnd, nullptr, FALSE);
+				}
 				else if (wParam == VK_LEFT && self->current > 0)
 					--self->current;
 				else if (wParam == VK_RIGHT && self->current + 1 < self->frames.size())
@@ -2316,6 +3194,9 @@ namespace Telemetry
 					if (wParam == 'F' || wParam == 'f')
 					{
 						self->search_active = true;
+						// Always scroll timelines to top when initiating search
+						self->scroll_pos = 0;
+						self->ClampTimeline(hWnd);
 						InvalidateRect(hWnd, nullptr, FALSE);
 					}
 				}
@@ -2374,9 +3255,8 @@ namespace Telemetry
 			cursor_arrow = LoadCursorW(nullptr, IDC_ARROW);
 			cursor_hand = LoadCursorW(nullptr, IDC_HAND);
 			cursor_grab = LoadCursorW(nullptr, IDC_SIZEALL);
-		}
-
-		void ClampTimeline(HWND hWnd)
+			cursor_sizens = LoadCursorW(nullptr, IDC_SIZENS);
+		}		void ClampTimeline(HWND hWnd)
 		{
 			RECT rc{};
 			GetClientRect(hWnd, &rc);
@@ -2400,8 +3280,18 @@ namespace Telemetry
 			int		  content_h = top_margin;
 			content_h += (int)plot_data.size() * (gh + spacing_numcat);
 			content_h += (int)cat_data.size() * (gh + spacing_numcat);
-			content_h += (int)point2d_data.size() * (gh2 + spacing_2d3d);
-			content_h += (int)point3d_data.size() * (gh2 + spacing_2d3d);
+			// Initialize defaults for spatial panels if absent
+			int default_spatial_h = gh2;
+			for (auto& kv : point2d_data)
+				if (!panel2d_height.count(kv.first)) panel2d_height[kv.first] = default_spatial_h;
+			for (auto& kv : point3d_data)
+				if (!panel3d_height.count(kv.first)) panel3d_height[kv.first] = default_spatial_h;
+			for (auto& kv : panel2d_height)
+				content_h += kv.second + spacing_2d3d;
+			for (auto& kv : panel3d_height)
+				content_h += kv.second + spacing_2d3d;
+			if (max_events_per_frame > 0)
+				content_h += std::max(60, (int)(max_event_name_length * 8 + 30)) + 50;
 			int visible_h = rc.bottom;
 			int max_v = std::max(0, content_h - visible_h);
 			if (scroll_pos < 0)
@@ -2472,6 +3362,51 @@ namespace Telemetry
 			current = idx;
 		}
 
+		size_t IndexFromTimelineX(int x, int client_w) const
+		{
+			if (frames.empty())
+				return 0;
+			int left_w = client_w / 2;
+			int pane_w = client_w - left_w;
+			int sb_w = GetSystemMetrics(SM_CXVSCROLL);
+			int g_left = 10, g_right = pane_w - 10 - sb_w;
+			int view_w = g_right - g_left;
+			if (view_w <= 0)
+				return 0;
+			int local = x - left_w;
+			int gx = local - g_left;
+			if (gx < 0)
+				gx = 0;
+			if (gx > view_w)
+				gx = view_w;
+			double eff = (double)view_w * zoom_factor;
+			double start_frac = (eff > 0.0) ? (scroll_h / eff) : 0.0;
+			double view_frac = (eff > 0.0) ? ((double)view_w / eff) : 1.0;
+			double nx = (double)gx / (double)view_w;
+			double xf = nx * view_frac + start_frac;
+			xf = std::max(0.0, std::min(1.0, xf));
+			size_t n = frames.size();
+			size_t idx = (size_t)(xf * (n - 1) + 0.5);
+			if (idx >= n)
+				idx = n - 1;
+			return idx;
+		}
+
+		bool HasSelection() const
+		{
+			return selection_start != (size_t)-1 && selection_end != (size_t)-1 && selection_start <= selection_end;
+		}
+		void GetSelectionRange(size_t& outStart, size_t& outEnd) const
+		{
+			if (!HasSelection())
+			{
+				outStart = outEnd = 0;
+				return;
+			}
+			outStart = selection_start;
+			outEnd = selection_end;
+		}
+
 		static void project_iso(float nx, float ny, float nz, float& outx, float& outy)
 		{
 			float xp = (nx - nz) * 0.866f;
@@ -2519,6 +3454,8 @@ namespace Telemetry
 			int			 sb_w = GetSystemMetrics(SM_CXVSCROLL), sb_h = GetSystemMetrics(SM_CYHSCROLL);
 			label_hits.clear();
 			pin_hits.clear();
+			resize_hits.clear();
+			spatial_hits.clear();
 			// Draw search bar (top right of timeline area) when active
 			if (search_active)
 			{
@@ -2574,7 +3511,8 @@ namespace Telemetry
 						if (async_decoded_index != current)
 						{
 							requested_frame.store(current);
-							if (hDecodeEvent) SetEvent(hDecodeEvent);
+							if (hDecodeEvent)
+								SetEvent(hDecodeEvent);
 						}
 						{
 							std::lock_guard<std::mutex> lk(async_mutex);
@@ -2607,7 +3545,6 @@ namespace Telemetry
 							drawBmp = cached->bmp;
 							decoded_w = cached->w;
 							decoded_h = cached->h;
-							decoded_cache_idx = cached->index;
 						}
 						DWORD nowTick = GetTickCount();
 						bool  throttleActive =
@@ -2639,8 +3576,8 @@ namespace Telemetry
 								}
 								if (frame_dur_hns == 0)
 									frame_dur_hns = reader.EstimatedFrameDurationHns();
-								HRESULT hrPrimary = reader.DecodeFrame(
-									(uint64_t)current, frame_dur_hns, decoded_cache_bmp, decoded_w, decoded_h);
+								HRESULT hrPrimary = reader.DecodeFrame((uint64_t)(current + frame_index_offset),
+									frame_dur_hns, decoded_cache_bmp, decoded_w, decoded_h);
 								last_decode_tick = nowTick;
 								bool needFallback = (FAILED(hrPrimary) || !decoded_cache_bmp);
 								if (!needFallback && decoded_cache_bmp
@@ -2654,11 +3591,14 @@ namespace Telemetry
 								}
 								if (needFallback)
 								{
-									// Sequential fallback (may trigger reader rewind if earlier frame then sequentialIndex)
+									// Sequential fallback (may trigger reader rewind if earlier frame then
+									// sequentialIndex)
 									HBITMAP seqBmp = nullptr;
 									int		sw = 0, sh = 0;
-									HRESULT hrSeq = reader.DecodeFrameSequential((uint64_t)current, seqBmp, sw, sh);
-									bool	seqOk = SUCCEEDED(hrSeq) && seqBmp;
+									HRESULT hrSeq = reader.DecodeFrameSequential(
+										(uint64_t)(current + frame_index_offset), seqBmp, sw, sh);
+									// Adjust for range offset if primary failed before this fallback
+									bool seqOk = SUCCEEDED(hrSeq) && seqBmp;
 									if (seqOk && seqBmp && IsBitmapMostlyBlack(seqBmp, sw, sh))
 									{
 										seqOk = false;
@@ -2714,7 +3654,8 @@ namespace Telemetry
 												DeleteObject(front.bmp);
 											frame_cache.pop_front();
 										}
-										frame_cache.push_back(DecodedFrameCacheEntry{ current, cloneBmp, cw, ch, nowTick });
+										frame_cache.push_back(
+											DecodedFrameCacheEntry{ current, cloneBmp, cw, ch, nowTick });
 									}
 									else if (cloneBmp)
 									{
@@ -2784,6 +3725,57 @@ namespace Telemetry
 				wss << L"Frame " << current << L"/" << (frames.empty() ? 0 : (frames.size() - 1));
 				auto ws = wss.str();
 				TextOutW(hdc, 10, H - sb_h - 30, ws.c_str(), (int)ws.size());
+
+				// Draw current frame event labels on bottom right of viewport
+				if (current < frames.size() && !frames[current].events.empty())
+				{
+					const auto& current_events = frames[current].events;
+					int			label_x = left_w - 15;	 // Right side with margin
+					int			label_y = H - sb_h - 10; // Bottom with margin
+					int			line_height = 18;
+
+					// Create font for event labels
+					LOGFONTA lf_event{};
+					lf_event.lfHeight = -12;
+					lf_event.lfWeight = FW_NORMAL;
+					lf_event.lfCharSet = DEFAULT_CHARSET;
+					lf_event.lfQuality = ANTIALIASED_QUALITY;
+					strcpy_s(lf_event.lfFaceName, "Segoe UI");
+					HFONT	hEventFont = CreateFontIndirectA(&lf_event);
+					HGDIOBJ oldEventFont = SelectObject(hdc, hEventFont);
+
+					SetBkMode(hdc, TRANSPARENT);
+
+					// Draw labels from bottom to top
+					for (int i = (int)current_events.size() - 1; i >= 0; --i)
+					{
+						const auto& e = current_events[i];
+						int			event_color_r = (int)(e.color.x * 255);
+						int			event_color_g = (int)(e.color.y * 255);
+						int			event_color_b = (int)(e.color.z * 255);
+
+						SetTextColor(hdc, RGB(event_color_r, event_color_g, event_color_b));
+						std::wstring wname(e.name.begin(), e.name.end());
+
+						// Measure text to right-align it
+						SIZE text_size{};
+						GetTextExtentPoint32W(hdc, wname.c_str(), (int)wname.size(), &text_size);
+						int text_x = label_x - text_size.cx;
+
+						// Draw text
+						TextOutW(hdc, text_x, label_y, wname.c_str(), (int)wname.size());
+						label_y -= line_height;
+
+						// Stop if we've reached the top of the viewport
+						if (label_y < 20)
+							break;
+					}
+
+					SelectObject(hdc, oldEventFont);
+					DeleteObject(hEventFont);
+					SetTextColor(hdc, RGB(255, 255, 255));
+				}
+
 				DeleteObject(clip);
 				SelectClipRgn(hdc, NULL);
 			}
@@ -2801,10 +3793,11 @@ namespace Telemetry
 				longest_key = std::max(longest_key, kv.first.size());
 			// transform keys are mirrored into point3d_data when needed; no need to include transform3d_data here
 			label_gutter = (int)std::min<size_t>(350, longest_key * 9 + 40);
-			HRGN clipR = CreateRectRgn(left_w - label_gutter, 0, W - sb_w, H - sb_h);
-			SelectClipRgn(hdc, clipR);
+			// Set viewport to right pane, and clip in device coords to the right area
 			POINT oldOrg{};
 			SetViewportOrgEx(hdc, left_w, -scroll_pos, &oldOrg);
+			HRGN clipR = CreateRectRgn(left_w, 0, W - sb_w, H - sb_h);
+			SelectClipRgn(hdc, clipR);
 			int	   bottom_y = 20, graph_h = 150;
 			int	   g_left = 10, g_right = pane_w - 10 - sb_w;
 			int	   view_w = std::max(1, g_right - g_left);
@@ -2855,6 +3848,33 @@ namespace Telemetry
 					mn -= 1;
 					mx += 1;
 				}
+				// Get or set custom height for this numeric timeline graph
+				int current_graph_h = timeline_numeric_height.count(key) ? timeline_numeric_height[key] : graph_h;
+				if (!timeline_numeric_height.count(key)) timeline_numeric_height[key] = current_graph_h;
+				// Precompute selection bounds using full frame rectangles
+				int sel_sx = -1, sel_ex = -1, sel_axT = bottom_y + 30, sel_axB = bottom_y + current_graph_h;
+				int frame_px_sel = std::max(1,
+					(int)std::round(((double)(g_right - g_left)) / (double)std::max<size_t>(1, (n > 1 ? n - 1 : 1))
+						/ std::max(1e-9, view_frac)));
+				if (HasSelection())
+				{
+					size_t sIdx = 0, eIdx = 0;
+					GetSelectionRange(sIdx, eIdx);
+					double sxf = (n > 1) ? (double)sIdx / (double)(n - 1) : 0.0;
+					double exf = (n > 1) ? (double)eIdx / (double)(n - 1) : 0.0;
+					double snx = (sxf - start_frac) / view_frac;
+					double enx = (exf - start_frac) / view_frac;
+					int center_sx = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, snx)));
+					int center_ex = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, enx)));
+					int left_start = center_sx - frame_px_sel / 2;
+					int right_end = center_ex + frame_px_sel / 2;
+					if (right_end < left_start)
+						std::swap(right_end, left_start);
+					left_start = std::max(g_left, left_start);
+					right_end = std::min(g_right, right_end);
+					sel_sx = left_start;
+					sel_ex = right_end;
+				}
 				int labelX = 5;
 				TextOutA(hdc, labelX, bottom_y, key.c_str(), (int)key.size());
 				SIZE sz{};
@@ -2887,45 +3907,135 @@ namespace Telemetry
 				}
 				RECT lrc{ left_w + labelX, bottom_y - scroll_pos, left_w + labelX + sz.cx, bottom_y - scroll_pos + 16 };
 				label_hits.push_back(LabelHit{ lrc, key, LabelHit::Numeric });
-				int axT = bottom_y + 30, axB = bottom_y + graph_h;
-				MoveToEx(hdc, g_left, axB, NULL);
-				LineTo(hdc, g_right, axB);
-				MoveToEx(hdc, g_left, axT, NULL);
-				LineTo(hdc, g_left, axB);
-				bool first = true;
-				for (size_t i = 0; i < vals.size(); ++i)
+				int axT = bottom_y + 30, axB = bottom_y + current_graph_h;
+				// Background fill (timeline background)
 				{
-					double xf = n > 1 ? (double)i / (n - 1) : 0.5;
-					double nx = (xf - start_frac) / view_frac;
-					if (nx < 0 || nx > 1)
-						continue;
-					int	   x = g_left + (int)((g_right - g_left) * nx);
-					double yf = (vals[i] - mn) / (mx - mn);
-					int	   y = axB - (int)((axB - axT) * yf);
-					if (first)
-					{
-						MoveToEx(hdc, x, y, NULL);
-						first = false;
-					}
-					else
-						LineTo(hdc, x, y);
+					RECT bg{ g_left, axT, g_right, axB };
+					HBRUSH br = CreateSolidBrush(RGB(17, 17, 17));
+					FillRect(hdc, &bg, br);
+					DeleteObject(br);
 				}
+				// Very faint frame boundary lines if frame width > 1px
+				if (frame_px_sel > 1)
+				{
+					int start_idx = (int)std::floor(start_frac * (n > 1 ? n - 1 : 0));
+					int end_idx = (int)std::ceil((start_frac + view_frac) * (n > 1 ? n - 1 : 0));
+					start_idx = std::max(0, start_idx);
+					end_idx = std::min((int)n - 1, end_idx);
+					HPEN penFaint = CreatePen(PS_SOLID, 1, RGB(35, 35, 35));
+					HGDIOBJ oldPF = SelectObject(hdc, penFaint);
+					for (int i = start_idx; i <= end_idx; ++i)
+					{
+						double xf = n > 1 ? (double)i / (n - 1) : 0.5;
+						double nx = (xf - start_frac) / std::max(1e-9, view_frac);
+						if (nx < 0 || nx > 1) continue;
+						int center_x = g_left + (int)((g_right - g_left) * nx);
+						int frame_start_x = std::max(g_left, center_x - frame_px_sel / 2);
+						MoveToEx(hdc, frame_start_x, axT, NULL);
+						LineTo(hdc, frame_start_x, axB);
+					}
+					SelectObject(hdc, oldPF);
+					DeleteObject(penFaint);
+				}
+				// Selection overlay (white box) above background, below red indicator & plot lines
+				if (HasSelection() && sel_sx >= 0 && sel_ex > sel_sx)
+				{
+					int saved = SaveDC(hdc);
+					Gdiplus::Graphics go(hdc);
+					Gdiplus::SolidBrush sbr(Gdiplus::Color(255, 255, 255, 255));
+					go.FillRectangle(&sbr, sel_sx, sel_axT, sel_ex - sel_sx, sel_axB - sel_axT);
+					RestoreDC(hdc, saved);
+					SetViewportOrgEx(hdc, left_w, -scroll_pos, nullptr);
+					HRGN rgn_restore = CreateRectRgn(left_w, 0, W - sb_w, H - sb_h);
+					SelectClipRgn(hdc, rgn_restore);
+					DeleteObject(rgn_restore);
+				}
+				// Red current frame indicator aligned to full frame rectangle
 				double curf = n > 1 ? (double)current / (n - 1) : 0.5;
 				double ncur = (curf - start_frac) / view_frac;
 				if (ncur >= 0 && ncur <= 1)
 				{
-					int	   cx = g_left + (int)((g_right - g_left) * ncur);
-					int	   frame_px = std::max(1,
-						(int)std::round(((double)(g_right - g_left)) / (double)std::max<size_t>(1, (n > 1 ? n - 1 : 1))
-							/ std::max(1e-9, view_frac)));
-					int	   rx0 = std::max(g_left, cx - frame_px / 2);
-					int	   rx1 = std::min(g_right, rx0 + frame_px);
-					RECT   r{ rx0, axT, rx1, axB };
+					int center_cx = g_left + (int)((g_right - g_left) * ncur);
+					int frame_px = frame_px_sel; // same width as selection frame
+					int rx0 = center_cx - frame_px / 2;
+					int rx1 = rx0 + frame_px;
+					rx0 = std::max(g_left, rx0);
+					rx1 = std::min(g_right, rx1);
+					RECT r{ rx0, axT, rx1, axB };
 					HBRUSH hb = CreateSolidBrush(RGB(240, 60, 60));
 					FillRect(hdc, &r, hb);
 					DeleteObject(hb);
 				}
-				// Edge range labels
+				// Axis lines (draw after indicator but under plot lines treated as part of plot)
+				MoveToEx(hdc, g_left, axB, NULL);
+				LineTo(hdc, g_right, axB);
+				MoveToEx(hdc, g_left, axT, NULL);
+				LineTo(hdc, g_left, axB);
+				// Draw segments with dynamic pen (black inside selection, default outside)
+				// Optimized: draw horizontal segments where value doesn't change, plus connecting lines
+				HPEN   penDefault = CreatePen(PS_SOLID, 1, RGB(220, 220, 220));
+				HPEN   penBlack = CreatePen(PS_SOLID, 1, RGB(0, 0, 0));
+				size_t i = 0;
+				while (i < vals.size())
+				{
+					// Find the end of the segment where value stays the same
+					size_t i_end = i;
+					while (i_end + 1 < vals.size() && vals[i_end + 1] == vals[i])
+						++i_end;
+
+					// Draw horizontal line from i to i_end (optimized segment)
+					double xf0 = n > 1 ? (double)i / (n - 1) : 0.5;
+					double xf1 = n > 1 ? (double)i_end / (n - 1) : 0.5;
+					double nx0 = (xf0 - start_frac) / view_frac;
+					double nx1 = (xf1 - start_frac) / view_frac;
+
+					if (!(nx1 < 0 || nx0 > 1))
+					{
+						int	   x0 = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, nx0)));
+						int	   x1 = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, nx1)));
+						double yf0 = (vals[i] - mn) / (mx - mn);
+						int	   y0 = axB - (int)((axB - axT) * yf0);
+						double yf1 = (vals[i_end] - mn) / (mx - mn);
+						int	   y1 = axB - (int)((axB - axT) * yf1);
+						bool inSel0 = HasSelection() && sel_sx >= 0 && sel_ex > sel_sx && x0 >= sel_sx && x0 <= sel_ex;
+						bool inSel1 = HasSelection() && sel_sx >= 0 && sel_ex > sel_sx && x1 >= sel_sx && x1 <= sel_ex;
+						HGDIOBJ oldPenSeg = SelectObject(hdc, (inSel0 && inSel1) ? penBlack : penDefault);
+						MoveToEx(hdc, x0, y0, NULL);
+						LineTo(hdc, x1, y1);
+						SelectObject(hdc, oldPenSeg);
+					}
+
+					// Draw connecting line to next segment if it exists
+					if (i_end + 1 < vals.size())
+					{
+						double xf_end = n > 1 ? (double)i_end / (n - 1) : 0.5;
+						double xf_next = n > 1 ? (double)(i_end + 1) / (n - 1) : 0.5;
+						double nx_end = (xf_end - start_frac) / view_frac;
+						double nx_next = (xf_next - start_frac) / view_frac;
+
+						if (!(nx_next < 0 || nx_end > 1))
+						{
+							int	   x_end = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, nx_end)));
+							int	   x_next = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, nx_next)));
+							double yf_end = (vals[i_end] - mn) / (mx - mn);
+							int	   y_end = axB - (int)((axB - axT) * yf_end);
+							double yf_next = (vals[i_end + 1] - mn) / (mx - mn);
+							int	   y_next = axB - (int)((axB - axT) * yf_next);
+							bool   inSel_end =
+								HasSelection() && sel_sx >= 0 && sel_ex > sel_sx && x_end >= sel_sx && x_end <= sel_ex;
+							bool inSel_next = HasSelection() && sel_sx >= 0 && sel_ex > sel_sx && x_next >= sel_sx
+								&& x_next <= sel_ex;
+							HGDIOBJ oldPenConn = SelectObject(hdc, (inSel_end && inSel_next) ? penBlack : penDefault);
+							MoveToEx(hdc, x_end, y_end, NULL);
+							LineTo(hdc, x_next, y_next);
+							SelectObject(hdc, oldPenConn);
+						}
+					}
+
+					i = i_end + 1;
+				}
+				DeleteObject(penDefault);
+				DeleteObject(penBlack);
 				std::ostringstream mnS;
 				mnS.setf(std::ios::fixed);
 				mnS << std::setprecision(2) << mn;
@@ -2944,7 +4054,12 @@ namespace Telemetry
 				SIZE sRSZ{};
 				GetTextExtentPoint32A(hdc, sR.c_str(), (int)sR.size(), &sRSZ);
 				TextOutA(hdc, g_right - sRSZ.cx, axB + 2, sR.c_str(), (int)sR.size());
-				bottom_y += graph_h + 50; // extra spacing to avoid overlap and keep labels clear
+				// Add resize hit strip at bottom edge (pinned numeric timeline graph)
+				{
+					RECT rsz{ left_w + g_left, axB - 4 - scroll_pos, left_w + g_right, axB - scroll_pos };
+					resize_hits.push_back(ResizeHit{ rsz, key, false, true, true, false });
+				}
+				bottom_y += current_graph_h + 50; // extra spacing to avoid overlap and keep labels clear
 			}
 			// Categorical keys (sorted, used in both phases)
 			std::vector<std::string> cat_keys;
@@ -2966,7 +4081,89 @@ namespace Telemetry
 				const auto& vals = cat_data[key];
 				if (vals.empty())
 					continue;
-				int axT = bottom_y + 20, axB = bottom_y + graph_h;
+				// Get or set custom height for this categorical timeline graph
+				int current_graph_h_cat = timeline_categorical_height.count(key) ? timeline_categorical_height[key] : graph_h;
+				if (!timeline_categorical_height.count(key)) timeline_categorical_height[key] = current_graph_h_cat;
+				int axT = bottom_y + 20, axB = bottom_y + current_graph_h_cat;
+				// Background (timeline background)
+				{
+					RECT bg{ g_left, axT, g_right, axB };
+					HBRUSH br = CreateSolidBrush(RGB(17, 17, 17));
+					FillRect(hdc, &bg, br);
+					DeleteObject(br);
+				}
+				// Compute frame pixel width then draw faint frame boundary lines (pinned categorical)
+				int frame_px_cat = std::max(1,
+					(int)std::round(((double)(g_right - g_left)) / (double)std::max<size_t>(1, (n > 1 ? n - 1 : 1))
+						/ std::max(1e-9, view_frac)));
+				if (frame_px_cat > 1)
+				{
+					int start_idx = (int)std::floor(start_frac * (n > 1 ? n - 1 : 0));
+					int end_idx = (int)std::ceil((start_frac + view_frac) * (n > 1 ? n - 1 : 0));
+					start_idx = std::max(0, start_idx);
+					end_idx = std::min((int)n - 1, end_idx);
+					HPEN penFaint = CreatePen(PS_SOLID, 1, RGB(35, 35, 35));
+					HGDIOBJ oldPF = SelectObject(hdc, penFaint);
+					for (int i = start_idx; i <= end_idx; ++i)
+					{
+						double xf = n > 1 ? (double)i / (n - 1) : 0.5;
+						double nx = (xf - start_frac) / std::max(1e-9, view_frac);
+						if (nx < 0 || nx > 1) continue;
+						int center_x = g_left + (int)((g_right - g_left) * nx);
+						int frame_start_x = std::max(g_left, center_x - frame_px_cat / 2);
+						MoveToEx(hdc, frame_start_x, axT, NULL);
+						LineTo(hdc, frame_start_x, axB);
+					}
+					SelectObject(hdc, oldPF);
+					DeleteObject(penFaint);
+				}
+				// Selection overlay (white) above background, aligned to categorical frame rectangles
+				int sel_sx = -1, sel_ex = -1;
+				if (HasSelection())
+				{
+					size_t sIdx = 0, eIdx = 0;
+					GetSelectionRange(sIdx, eIdx);
+					double sxf = (n > 1) ? (double)sIdx / (double)(n - 1) : 0.0;
+					double exf = (n > 1) ? (double)eIdx / (double)(n - 1) : 0.0;
+					double snx = (sxf - start_frac) / view_frac;
+					double enx = (exf - start_frac) / view_frac;
+					int center_sx = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, snx)));
+					int center_ex = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, enx)));
+					int left_start = center_sx - frame_px_cat / 2;
+					int right_end = center_ex + frame_px_cat / 2;
+					if (right_end < left_start)
+						std::swap(right_end, left_start);
+					left_start = std::max(g_left, left_start);
+					right_end = std::min(g_right, right_end);
+					sel_sx = left_start;
+					sel_ex = right_end;
+					int saved2 = SaveDC(hdc);
+					Gdiplus::Graphics go2(hdc);
+					Gdiplus::SolidBrush sbr(Gdiplus::Color(255, 255, 255, 255));
+					go2.FillRectangle(&sbr, sel_sx, axT, sel_ex - sel_sx, axB - axT);
+					RestoreDC(hdc, saved2);
+					SetViewportOrgEx(hdc, left_w, -scroll_pos, nullptr);
+					HRGN rgn_restore2 = CreateRectRgn(left_w, 0, W - sb_w, H - sb_h);
+					SelectClipRgn(hdc, rgn_restore2);
+					DeleteObject(rgn_restore2);
+				}
+				// Red current frame indicator below plot lines layer aligned to frame rectangle
+				double curf_cat = n > 1 ? (double)current / (n - 1) : 0.5;
+				double ncur_cat = (curf_cat - start_frac) / view_frac;
+				if (ncur_cat >= 0 && ncur_cat <= 1)
+				{
+					int center_cx = g_left + (int)((g_right - g_left) * ncur_cat);
+					int frame_px = frame_px_cat;
+					int rx0 = center_cx - frame_px / 2;
+					int rx1 = rx0 + frame_px;
+					rx0 = std::max(g_left, rx0);
+					rx1 = std::min(g_right, rx1);
+					RECT r{ rx0, axT, rx1, axB };
+					HBRUSH hb = CreateSolidBrush(RGB(240, 60, 60));
+					FillRect(hdc, &r, hb);
+					DeleteObject(hb);
+				}
+				// Axis baseline (plot layer) after indicator
 				MoveToEx(hdc, g_left, axB, NULL);
 				LineTo(hdc, g_right, axB);
 				int labelX = 5;
@@ -3006,7 +4203,8 @@ namespace Telemetry
 					COLORREF oldC = GetTextColor(hdc);
 					if (i == curIdx)
 						SetTextColor(hdc, RGB(100, 200, 255));
-					TextOutA(hdc, -label_gutter + 5, y - 8, levels[i].c_str(), (int)levels[i].size());
+					// Draw categorical level labels just inside graph left edge
+					TextOutA(hdc, g_left + 2, y - 8, levels[i].c_str(), (int)levels[i].size());
 					SetTextColor(hdc, oldC);
 				}
 				RECT lrc{ left_w + labelX, bottom_y - scroll_pos, left_w + labelX + szK.cx,
@@ -3016,16 +4214,21 @@ namespace Telemetry
 					int id = idx.count(v) ? idx[v] : 0;
 					return axT + (int)((id + 0.5) * step);
 					};
+				HPEN penDefaultCat = CreatePen(PS_SOLID, 1, RGB(220, 220, 220));
+				HPEN penBlackCat = CreatePen(PS_SOLID, 1, RGB(0, 0, 0));
 				for (size_t i = 0; i + 1 < vals.size(); ++i)
 				{
 					double xf0 = n > 1 ? (double)i / (n - 1) : 0.5, xf1 = n > 1 ? (double)(i + 1) / (n - 1) : 0.5;
 					double nx0 = (xf0 - start_frac) / view_frac, nx1 = (xf1 - start_frac) / view_frac;
 					if (nx1 < 0 || nx0 > 1)
 						continue;
-					int x0 = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, nx0)));
-					int x1 = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, nx1)));
-					int y0 = y_for(vals[i]);
-					int y1 = y_for(vals[i + 1]);
+					int		x0 = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, nx0)));
+					int		x1 = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, nx1)));
+					int		y0 = y_for(vals[i]);
+					int		y1 = y_for(vals[i + 1]);
+					bool	inSel0 = HasSelection() && sel_sx >= 0 && x0 >= sel_sx && x0 <= sel_ex;
+					bool	inSel1 = HasSelection() && sel_sx >= 0 && x1 >= sel_sx && x1 <= sel_ex;
+					HGDIOBJ oldPenSeg = SelectObject(hdc, (inSel0 && inSel1) ? penBlackCat : penDefaultCat);
 					MoveToEx(hdc, x0, y0, NULL);
 					LineTo(hdc, x1, y0);
 					if (y1 != y0 && nx1 >= 0 && nx1 <= 1)
@@ -3033,23 +4236,16 @@ namespace Telemetry
 						MoveToEx(hdc, x1, y0, NULL);
 						LineTo(hdc, x1, y1);
 					}
+					SelectObject(hdc, oldPenSeg);
 				}
-				double curf = n > 1 ? (double)current / (n - 1) : 0.5;
-				double ncur = (curf - start_frac) / view_frac;
-				if (ncur >= 0 && ncur <= 1)
+				DeleteObject(penDefaultCat);
+				DeleteObject(penBlackCat);
+				// Add resize hit strip at bottom edge (pinned categorical timeline graph)
 				{
-					int	   cx = g_left + (int)((g_right - g_left) * ncur);
-					int	   frame_px = std::max(1,
-						(int)std::round(((double)(g_right - g_left)) / (double)std::max<size_t>(1, (n > 1 ? n - 1 : 1))
-							/ std::max(1e-9, view_frac)));
-					int	   rx0 = std::max(g_left, cx - frame_px / 2);
-					int	   rx1 = std::min(g_right, rx0 + frame_px);
-					RECT   r{ rx0, axT, rx1, axB };
-					HBRUSH hb = CreateSolidBrush(RGB(240, 60, 60));
-					FillRect(hdc, &r, hb);
-					DeleteObject(hb);
+					RECT rsz{ left_w + g_left, axB - 4 - scroll_pos, left_w + g_right, axB - scroll_pos };
+					resize_hits.push_back(ResizeHit{ rsz, key, false, true, false, true });
 				}
-				bottom_y += graph_h + 40;
+				bottom_y += current_graph_h_cat + 40;
 			}
 			// Close viewport to draw 2D/3D pinned phase next
 			SelectObject(hdc, oldPen);
@@ -3057,6 +4253,11 @@ namespace Telemetry
 			SetViewportOrgEx(hdc, oldOrg.x, oldOrg.y, nullptr);
 			DeleteObject(clipR);
 			SelectClipRgn(hdc, NULL);
+			// Reapply right-pane viewport & clip for pinned 2D/3D so selection cannot shift drawing left
+			POINT oldOrg2{}; // store original (likely 0,0) again for later restoration
+			SetViewportOrgEx(hdc, left_w, -scroll_pos, &oldOrg2);
+			HRGN clipR_pinnedSpatial = CreateRectRgn(left_w, 0, W - sb_w, H - sb_h);
+			SelectClipRgn(hdc, clipR_pinnedSpatial);
 			// 2D panels (double drawing size) - Phase A: pinned only
 			std::vector<std::string> p2_keys;
 			p2_keys.reserve(point2d_data.size());
@@ -3074,7 +4275,8 @@ namespace Telemetry
 				if (pinned_keys.count(key) == 0)
 					continue;
 				auto& vec = point2d_data[key];
-				int	  ph = graph_h * 2;
+				int	  ph = panel2d_height.count(key) ? panel2d_height[key] : (graph_h * 2);
+				if (!panel2d_height.count(key)) panel2d_height[key] = ph;
 				int	  size = std::min(g_right - g_left, ph - 20);
 				int	  margin = 10;
 				int	  cx = g_left + (g_right - g_left - size) / 2;
@@ -3094,9 +4296,30 @@ namespace Telemetry
 				HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
 				HPEN	axP = CreatePen(PS_SOLID, 1, RGB(200, 200, 200));
 				HGDIOBJ op = SelectObject(hdc, axP);
-				Rectangle(hdc, left_w + cx, cy - scroll_pos, left_w + cx + size, cy + size - scroll_pos);
-				int axL = left_w + cx + margin, axR = left_w + cx + size - margin, axT = cy - scroll_pos + margin,
-					axB = cy - scroll_pos + size - margin;
+				// Background fill for 2D panel
+				{
+					// Viewport origin already offset by (left_w, -scroll_pos)
+					RECT	panel{ cx, cy, cx + size, cy + size };
+					HBRUSH br = CreateSolidBrush(RGB(17, 17, 17));
+					FillRect(hdc, &panel, br);
+					DeleteObject(br);
+				}
+				// Resize hit strip (bottom edge)
+				{
+					// Store in client coords (add left_w, subtract scroll_pos) for hit testing
+					RECT rsz{ left_w + cx, cy + size - 4 - scroll_pos, left_w + cx + size, cy + size - scroll_pos };
+					resize_hits.push_back(ResizeHit{ rsz, key, false, true });
+				}
+				// Spatial panel hit area (for panning)
+				{
+					int axL = cx + margin, axT = cy + margin;
+					int drawableSize = size - 2 * margin;
+					RECT spatialRc{ left_w + axL, axT - scroll_pos, left_w + axL + drawableSize, axT - scroll_pos + drawableSize };
+					spatial_hits.push_back(SpatialHit{ spatialRc, key, false, size, margin });
+				}
+				Rectangle(hdc, cx, cy, cx + size, cy + size);
+				int axL = cx + margin, axR = cx + size - margin, axT = cy + margin,
+					axB = cy + size - margin;
 				MoveToEx(hdc, axL, axB, NULL);
 				LineTo(hdc, axR, axB);
 				MoveToEx(hdc, axL, axB, NULL);
@@ -3106,7 +4329,8 @@ namespace Telemetry
 				SelectObject(hdc, oldBr);
 				// key + current 2D value (colored)
 				int labelX2 = 5;
-				TextOutA(hdc, left_w + labelX2, bottom_y - scroll_pos, key.c_str(), (int)key.size());
+				// TextOut with viewport origin applied
+				TextOutA(hdc, labelX2, bottom_y, key.c_str(), (int)key.size());
 				SIZE szk{};
 				GetTextExtentPoint32A(hdc, key.c_str(), (int)key.size(), &szk);
 				const char* pinPinned2D = "[*]";
@@ -3114,27 +4338,31 @@ namespace Telemetry
 				const char* pinTxt2D = (pinned_keys.count(key) != 0) ? pinPinned2D : pinUnpinned2D;
 				SIZE		szPin2D{};
 				GetTextExtentPoint32A(hdc, pinTxt2D, (int)strlen(pinTxt2D), &szPin2D);
-				int pinX2D_abs = left_w + labelX2 + szk.cx + 6;
-				TextOutA(hdc, pinX2D_abs, bottom_y - scroll_pos, pinTxt2D, (int)strlen(pinTxt2D));
-				RECT prc2D{ pinX2D_abs, bottom_y - scroll_pos, pinX2D_abs + szPin2D.cx, bottom_y - scroll_pos + 16 };
+				int pinX2D_abs = labelX2 + szk.cx + 6;
+				TextOutA(hdc, pinX2D_abs, bottom_y, pinTxt2D, (int)strlen(pinTxt2D));
+				// Hit rect needs client coords -> add left_w and subtract scroll_pos
+				RECT prc2D{ left_w + pinX2D_abs, bottom_y - scroll_pos, left_w + pinX2D_abs + szPin2D.cx, bottom_y - scroll_pos + 16 };
 				pin_hits.push_back(PinHit{ prc2D, key });
 				if (!vec.empty())
 				{
 					const auto& pcur = vec[std::min(current, vec.size() - 1)];
 					std::ostringstream oss;
 					oss.setf(std::ios::fixed);
-					oss << std::setprecision(3) << "  (" << pcur.X << ", " << pcur.Y << ")";
+					oss << std::setprecision(3) << "  (" << pcur.x << ", " << pcur.y << ")";
 					auto	 s = oss.str();
 					COLORREF oldC = GetTextColor(hdc);
 					SetTextColor(hdc, RGB(100, 200, 255));
 					int valX = pinX2D_abs + szPin2D.cx + 6;
-					TextOutA(hdc, valX, bottom_y - scroll_pos, s.c_str(), (int)s.size());
+					TextOutA(hdc, valX, bottom_y, s.c_str(), (int)s.size());
 					SetTextColor(hdc, oldC);
 				}
 				if (!vec.empty())
 				{
 					auto rf = range2d[key];
 					auto pcur = vec[std::min(current, vec.size() - 1)];
+					// Use absolute center decoupled from current point
+					auto& ctr = panel2d_center[key];
+					if (panel2d_center.find(key) == panel2d_center.end()) ctr = Vec2f{ pcur.x, pcur.y };
 					auto make_window = [&](float center, float fmin, float fmax) {
 						float w = (fmax - fmin) / (float)std::max(1.0, spatial_zoom);
 						if (w < 1e-4f)
@@ -3153,8 +4381,8 @@ namespace Telemetry
 						}
 						return std::pair<float, float>(mn, mx);
 						};
-					auto wx = make_window(pcur.X, rf.minx, rf.maxx);
-					auto wy = make_window(pcur.Y, rf.miny, rf.maxy);
+					auto wx = make_window(ctr.x, rf.minx, rf.maxx);
+					auto wy = make_window(ctr.y, rf.miny, rf.maxy);
 					// Edge range labels
 					std::ostringstream xminS;
 					xminS.setf(std::ios::fixed);
@@ -3184,7 +4412,7 @@ namespace Telemetry
 					TextOutA(hdc, leftEdge + margin, topEdge - 16, symax.c_str(), (int)symax.size());
 					TextOutA(hdc, leftEdge + margin + 80, bottomEdge + 2, symin.c_str(), (int)symin.size());
 					RECT lrc{ left_w + labelX2, bottom_y - scroll_pos, left_w + labelX2 + szk.cx,
-						bottom_y - scroll_pos + 16 };
+						bottom_y - scroll_pos + 16 }; // client coords for hit
 					label_hits.push_back(LabelHit{ lrc, key, LabelHit::Point2D });
 					Gdiplus::Graphics g(hdc);
 					g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
@@ -3192,34 +4420,52 @@ namespace Telemetry
 					size_t start = (c > 50 ? c - 50 : 0);
 					size_t end = std::min(npts - 1, c + 50);
 					size_t span = (end >= start ? (end - start) : 0);
+					// Draw connecting lines between consecutive valid points
+					Gdiplus::Pen penLines(Gdiplus::Color(120, 140, 140, 140), 1.0f);
+					Gdiplus::PointF prevPt(0, 0);
+					bool hasPrev = false;
 					for (size_t i = start; i <= end; ++i)
 					{
 						const auto& p = vec[i];
-						// Skip points outside current spatial window instead of clamping
-						if (p.X < wx.first || p.X > wx.second || p.Y < wy.first || p.Y > wy.second)
+						if (p.x < wx.first || p.x > wx.second || p.y < wy.first || p.y > wy.second)
+						{
+							hasPrev = false;
 							continue;
-						float  nx = (p.X - wx.first) / std::max(0.0001f, (wx.second - wx.first));
-						float  ny = (p.Y - wy.first) / std::max(0.0001f, (wy.second - wy.first));
-						int	   px = cx + margin + (int)((size - 2 * margin) * nx);
-						int	   py = cy + (size - margin) - (int)((size - 2 * margin) * ny);
+						}
+						float nx = (p.x - wx.first) / std::max(0.0001f, (wx.second - wx.first));
+						float ny = (p.y - wy.first) / std::max(0.0001f, (wy.second - wy.first));
+						int px = cx + margin + (int)((size - 2 * margin) * nx);
+						int py = cy + (size - margin) - (int)((size - 2 * margin) * ny);
+						Gdiplus::PointF curPt((Gdiplus::REAL)px, (Gdiplus::REAL)py);
+						if (hasPrev)
+							g.DrawLine(&penLines, prevPt, curPt);
+						prevPt = curPt;
+						hasPrev = true;
+					}
+					// Draw points (second pass for overlap clarity)
+					for (size_t i = start; i <= end; ++i)
+					{
+						const auto& p = vec[i];
+						if (p.x < wx.first || p.x > wx.second || p.y < wy.first || p.y > wy.second)
+							continue;
+						float nx = (p.x - wx.first) / std::max(0.0001f, (wx.second - wx.first));
+						float ny = (p.y - wy.first) / std::max(0.0001f, (wy.second - wy.first));
+						int px = cx + margin + (int)((size - 2 * margin) * nx);
+						int py = cy + (size - margin) - (int)((size - 2 * margin) * ny);
 						size_t dist = (i > c ? i - c : c - i);
-						double normDist = (npts > 1) ? (double)dist / (double)(npts - 1) : 0.0;
-						int	   alpha = (i == c) ? 255 : (int)(40 + 215.0 * std::max(0.0, 1.0 - normDist));
-						if (alpha > 255)
-							alpha = 255;
-						if (alpha < 20)
-							alpha = 20;
+						// Stronger fade: use fixed distance fade instead of normalized
+						double fadeFactor = std::max(0.0, 1.0 - (double)dist / 20.0);
+						int alpha = (i == c) ? 255 : (int)(20 + 235.0 * fadeFactor);
+						alpha = std::clamp(alpha, 20, 255);
 						if (i == c)
 						{
 							Gdiplus::SolidBrush cur(Gdiplus::Color(255, 240, 60, 60));
-							g.FillEllipse(&cur, (Gdiplus::REAL)(left_w + px - 5), (Gdiplus::REAL)(py - scroll_pos - 5),
-								10.0f, 10.0f);
+							g.FillEllipse(&cur, (Gdiplus::REAL)(px - 5), (Gdiplus::REAL)(py - 5), 10.0f, 10.0f);
 						}
 						else
 						{
 							Gdiplus::SolidBrush hist(Gdiplus::Color(alpha, 180, 180, 180));
-							g.FillEllipse(&hist, (Gdiplus::REAL)(left_w + px - 2), (Gdiplus::REAL)(py - scroll_pos - 2),
-								4.0f, 4.0f);
+							g.FillEllipse(&hist, (Gdiplus::REAL)(px - 2), (Gdiplus::REAL)(py - 2), 4.0f, 4.0f);
 						}
 					}
 				}
@@ -3242,7 +4488,8 @@ namespace Telemetry
 				if (pinned_keys.count(key) == 0)
 					continue;
 				auto& vec = point3d_data[key];
-				int	  ph = graph_h * 2;
+				int	  ph = panel3d_height.count(key) ? panel3d_height[key] : (graph_h * 2);
+				if (!panel3d_height.count(key)) panel3d_height[key] = ph;
 				int	  size = std::min(g_right - g_left, ph - 20);
 				int	  margin = 10;
 				int	  cx = g_left + (g_right - g_left - size) / 2;
@@ -3262,7 +4509,26 @@ namespace Telemetry
 				HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
 				HPEN	boxP = CreatePen(PS_SOLID, 1, RGB(70, 70, 70));
 				HGDIOBJ op = SelectObject(hdc, boxP);
-				Rectangle(hdc, left_w + cx, cy - scroll_pos, left_w + cx + size, cy + size - scroll_pos);
+				// Background fill for 3D panel
+				{
+					RECT	panel{ cx, cy, cx + size, cy + size }; // viewport origin handles offsets
+					HBRUSH br = CreateSolidBrush(RGB(17, 17, 17));
+					FillRect(hdc, &panel, br);
+					DeleteObject(br);
+				}
+				// Resize hit strip bottom edge (3D)
+				{
+					RECT rsz{ left_w + cx, cy + size - 4 - scroll_pos, left_w + cx + size, cy + size - scroll_pos };
+					resize_hits.push_back(ResizeHit{ rsz, key, true, true });
+				}
+				// Spatial panel hit area for 3D (for panning)
+				{
+					int axL = cx + margin, axT = cy + margin;
+					int drawableSize = size - 2 * margin;
+					RECT spatialRc{ left_w + axL, axT - scroll_pos, left_w + axL + drawableSize, axT - scroll_pos + drawableSize };
+					spatial_hits.push_back(SpatialHit{ spatialRc, key, true, size, margin });
+				}
+				Rectangle(hdc, cx, cy, cx + size, cy + size);
 				auto mapIso = [&](float xn, float yn, float zn, int& ox, int& oy) {
 					// Rotate around cube center (0.5,0.5,0.5) using quaternion view orientation
 					double x = xn - 0.5, y = yn - 0.5, z = zn - 0.5;
@@ -3305,6 +4571,12 @@ namespace Telemetry
 				if (!vec.empty())
 				{
 					auto rf = range3d[key];
+					auto& ctr3 = panel3d_center[key];
+					if (panel3d_center.find(key) == panel3d_center.end())
+					{
+						const auto& defp = vec[std::min(current, vec.size() - 1)];
+						ctr3 = Vec3f_offset{ defp.x, defp.y, defp.z };
+					}
 					auto make_window = [&](float center, float fmin, float fmax) {
 						float w = (fmax - fmin) / (float)std::max(1.0, spatial_zoom);
 						if (w < 1e-4f)
@@ -3325,9 +4597,9 @@ namespace Telemetry
 						};
 					size_t		cidx = current;
 					const auto& p0 = vec[cidx];
-					auto		wx = make_window(p0.x, rf.minx, rf.maxx);
-					auto		wy = make_window(p0.y, rf.miny, rf.maxy);
-					auto		wz = make_window(p0.z, rf.minz, rf.maxz);
+					auto		wx = make_window(ctr3.x, rf.minx, rf.maxx);
+					auto		wy = make_window(ctr3.y, rf.miny, rf.maxy);
+					auto		wz = make_window(ctr3.z, rf.minz, rf.maxz);
 					// Edge range labels (min bottom-left, max top-left inside panel)
 					std::ostringstream minsLine;
 					minsLine.setf(std::ios::fixed);
@@ -3364,24 +4636,40 @@ namespace Telemetry
 					size_t start = (c > 50 ? c - 50 : 0);
 					size_t end = std::min(npts - 1, c + 50);
 					size_t span = (end >= start ? (end - start) : 0);
+					Gdiplus::Pen penLines3(Gdiplus::Color(120, 140, 140, 140), 1.0f);
+					bool hasPrev3 = false;
+					Gdiplus::PointF prevPt3;
 					for (size_t i = start; i <= end; ++i)
 					{
 						const auto& p = vec[i];
-						if (p.x < wx.first || p.x > wx.second || p.y < wy.first || p.y > wy.second || p.z < wz.first
-							|| p.z > wz.second)
+						if (p.x < wx.first || p.x > wx.second || p.y < wy.first || p.y > wy.second || p.z < wz.first || p.z > wz.second)
+						{
+							hasPrev3 = false;
+							continue;
+						}
+						float nx = clamp01(norm(p.x, wx));
+						float ny = clamp01(norm(p.y, wy));
+						float nz = clamp01(norm(p.z, wz));
+						int ix, iy2; mapIso(nx, ny, nz, ix, iy2);
+						Gdiplus::PointF currPt3((Gdiplus::REAL)ix, (Gdiplus::REAL)iy2);
+						if (hasPrev3)
+							g.DrawLine(&penLines3, prevPt3, currPt3);
+						prevPt3 = currPt3;
+						hasPrev3 = true;
+					}
+					for (size_t i = start; i <= end; ++i)
+					{
+						const auto& p = vec[i];
+						if (p.x < wx.first || p.x > wx.second || p.y < wy.first || p.y > wy.second || p.z < wz.first || p.z > wz.second)
 							continue;
 						float nx = clamp01(norm(p.x, wx));
 						float ny = clamp01(norm(p.y, wy));
 						float nz = clamp01(norm(p.z, wz));
-						int	  ix, iy2;
-						mapIso(nx, ny, nz, ix, iy2);
+						int ix, iy2; mapIso(nx, ny, nz, ix, iy2);
 						size_t dist = (i > c ? i - c : c - i);
-						double normDist = (npts > 1) ? (double)dist / (double)(npts - 1) : 0.0;
-						int	   alpha = (i == c) ? 255 : (int)(40 + 215.0 * std::max(0.0, 1.0 - normDist));
-						if (alpha > 255)
-							alpha = 255;
-						if (alpha < 20)
-							alpha = 20;
+						double fadeFactor = std::max(0.0, 1.0 - (double)dist / 20.0);
+						int alpha = (i == c) ? 255 : (int)(20 + 235.0 * fadeFactor);
+						alpha = std::clamp(alpha, 20, 255);
 						if (i == c)
 						{
 							Gdiplus::SolidBrush cur(Gdiplus::Color(255, 240, 60, 60));
@@ -3437,8 +4725,8 @@ namespace Telemetry
 					// Corner axis gizmo (bottom-left of panel) small size 50px, unaffected by scroll zoom window ranges
 					int	 gizSize = 42;
 					int	 gizMargin = 12;
-					int	 gizOX = left_w + cx + gizMargin + 6;
-					int	 gizOY = cy + size - gizSize - gizMargin - scroll_pos - 6;
+					int	 gizOX = cx + gizMargin + 6;
+					int	 gizOY = cy + size - gizSize - gizMargin - 6;
 					auto drawGizmo = [&]() {
 						double vx[3] = { 1, 0, 0 }, vy[3] = { 0, 1, 0 }, vz[3] = { 0, 0, 1 };
 						qRotateVec(view_q, vx[0], vx[1], vx[2]);
@@ -3481,10 +4769,295 @@ namespace Telemetry
 				SelectObject(hdc, oldBr);
 				bottom_y += ph + 40;
 			}
+			// Restore original viewport before starting unpinned phase; drop pinned spatial clip
+			SelectClipRgn(hdc, NULL);
+			SetViewportOrgEx(hdc, oldOrg2.x, oldOrg2.y, nullptr);
+			DeleteObject(clipR_pinnedSpatial);
+
+			// Events timeline: draw it now so it appears below pinned items but above everything else
+			if (max_events_per_frame > 0)
+			{
+				// Open right-pane viewport and clip to ensure proper positioning and visibility
+				POINT oldOrgEv{};
+				SetViewportOrgEx(hdc, left_w, -scroll_pos, &oldOrgEv);
+				HRGN clipR_events = CreateRectRgn(left_w, 0, W - sb_w, H - sb_h);
+				SelectClipRgn(hdc, clipR_events);
+
+				// Calculate height dynamically: check if labels or dots will be shown
+				// Use frame width to determine if labels can fit
+				int	 frame_px_width = std::max(1,
+					(int)std::round(((double)(g_right - g_left)) / (double)std::max<size_t>(1, (n > 1 ? n - 1 : 1))
+						/ std::max(1e-9, view_frac)));
+				bool will_show_labels = (frame_px_width >= 20);
+				int	 events_h;
+				if (will_show_labels)
+					events_h = std::max(60, (int)(max_event_name_length * 8 + 30)); // Height for labels
+				else
+					events_h =
+					std::max(30, max_events_per_frame * 8 + 20); // Height for dots (8px spacing * count + margin)
+				int axT = bottom_y + 20, axB = bottom_y + events_h;
+
+				// Title
+				TextOutA(hdc, 5, bottom_y, "Events", 6);
+
+				// Background
+				RECT   rBox{ g_left, axT, g_right, axB };
+				HBRUSH brBox = CreateSolidBrush(RGB(17, 17, 17));
+				FillRect(hdc, &rBox, brBox);
+				DeleteObject(brBox);
+
+				// Outline
+				HPEN	penBox = CreatePen(PS_SOLID, 1, RGB(100, 100, 100));
+				HGDIOBJ oldPenBox = SelectObject(hdc, penBox);
+				MoveToEx(hdc, g_left, axT, NULL);
+				LineTo(hdc, g_right, axT);
+				MoveToEx(hdc, g_left, axB, NULL);
+				LineTo(hdc, g_right, axB);
+				MoveToEx(hdc, g_left, axT, NULL);
+				LineTo(hdc, g_left, axB);
+				MoveToEx(hdc, g_right, axT, NULL);
+				LineTo(hdc, g_right, axB);
+				SelectObject(hdc, oldPenBox);
+				DeleteObject(penBox);
+
+				// Visible frame range (reuse existing n/start_frac/view_frac from earlier calculations)
+				int start_idx = (int)std::floor(start_frac * (n > 1 ? n - 1 : 0));
+				int end_idx = (int)std::ceil((start_frac + view_frac) * (n > 1 ? n - 1 : 0));
+				if (start_idx < 0)
+					start_idx = 0;
+				if (end_idx >= (int)n)
+					end_idx = (int)n - 1;
+
+				// Draw faint lines for ALL frames and highlight current frame
+				for (int i = start_idx; i <= end_idx; ++i)
+				{
+					if (i != (int)current)
+						continue;
+
+					double xf = n > 1 ? (double)i / (n - 1) : 0.5;
+					double nx = (xf - start_frac) / std::max(1e-9, view_frac);
+					if (nx < 0 || nx > 1)
+						continue;
+					int center_x = g_left + (int)((g_right - g_left) * nx);
+
+					int frame_start_x = std::max(g_left, center_x - frame_px_width / 2);
+					int frame_end_x = std::min(g_right, frame_start_x + frame_px_width);
+
+					RECT   highlightRect{ frame_start_x, axT, frame_end_x, axB };
+					HBRUSH brHighlight = CreateSolidBrush(RGB(80, 20, 20));
+					FillRect(hdc, &highlightRect, brHighlight);
+					DeleteObject(brHighlight);
+				}
+
+				// Draw faint lines for ALL frames
+				for (int i = start_idx; i <= end_idx; ++i)
+				{
+					double xf = n > 1 ? (double)i / (n - 1) : 0.5;
+					double nx = (xf - start_frac) / std::max(1e-9, view_frac);
+					if (nx < 0 || nx > 1)
+						continue;
+					int center_x = g_left + (int)((g_right - g_left) * nx);
+
+					int frame_start_x = std::max(g_left, center_x - frame_px_width / 2);
+
+					// Draw faint vertical line at frame start
+					HPEN	penFaint = CreatePen(PS_SOLID, 1, RGB(40, 40, 40));
+					HGDIOBJ oldPenFaint = SelectObject(hdc, penFaint);
+					MoveToEx(hdc, frame_start_x, axT, NULL);
+					LineTo(hdc, frame_start_x, axB);
+					SelectObject(hdc, oldPenFaint);
+					DeleteObject(penFaint);
+				}
+
+				// Set strict clipping region for event labels to prevent overflow
+				HRGN clipR_event_labels =
+					CreateRectRgn(left_w + g_left, axT - scroll_pos, left_w + g_right, axB - scroll_pos);
+				SelectClipRgn(hdc, clipR_event_labels);
+
+				// Draw events with scaled fonts
+				// Fixed positions within frame bounds, ordered left to right
+				for (int i = start_idx; i <= end_idx; ++i)
+				{
+					const auto& evs = frames[i].events;
+					if (evs.empty())
+						continue;
+
+					double xf = n > 1 ? (double)i / (n - 1) : 0.5;
+					double nx = (xf - start_frac) / std::max(1e-9, view_frac);
+					if (nx < 0 || nx > 1)
+						continue;
+					int center_x = g_left + (int)((g_right - g_left) * nx);
+
+					// Calculate frame boundaries based on actual frame width
+					int frame_left = center_x - frame_px_width / 2;
+					int frame_right = frame_left + frame_px_width;
+
+					// Clamp to visible area for display
+					int visible_left = std::max(g_left, frame_left);
+					int visible_right = std::min(g_right, frame_right);
+					int visible_width = visible_right - visible_left;
+
+					// Scale font to fit visible width
+					int		 font_size = std::max(8, std::min(14, visible_width / 3));
+					LOGFONTA lf{};
+					lf.lfHeight = -font_size;
+					lf.lfEscapement = 900; // 90 degrees counter-clockwise
+					lf.lfOrientation = 900;
+					lf.lfWeight = FW_NORMAL;
+					lf.lfCharSet = DEFAULT_CHARSET;
+					lf.lfQuality = ANTIALIASED_QUALITY;
+					strcpy_s(lf.lfFaceName, "Segoe UI");
+					HFONT	hRotatedFont = CreateFontIndirectA(&lf);
+					HGDIOBJ oldFont = SelectObject(hdc, hRotatedFont);
+
+					// Draw 90-degree rotated text labels with fixed positions
+					int	 num_events = (int)evs.size();
+					bool can_show_text = (visible_width >= 20); // Minimum width to show text
+
+					if (can_show_text)
+					{
+						// Draw text labels at fixed positions within frame bounds
+						// Positions are relative to frame, not viewport
+						int				 available_height = axB - axT - 10; // Available height for text (with margins)
+						std::vector<int> used_positions;					// Track used x positions to avoid overlaps
+
+						for (size_t j = 0; j < evs.size(); ++j)
+						{
+							const auto& e = evs[j];
+
+							int event_color_r = (int)(e.color.x * 255);
+							int event_color_g = (int)(e.color.y * 255);
+							int event_color_b = (int)(e.color.z * 255);
+
+							SetTextColor(hdc, RGB(event_color_r, event_color_g, event_color_b));
+							SetBkMode(hdc, TRANSPARENT);
+							std::wstring wname(e.name.begin(), e.name.end());
+
+							// Measure text extent (width when horizontal becomes height when rotated 90°)
+							SIZE text_size{};
+							GetTextExtentPoint32W(hdc, wname.c_str(), (int)wname.size(), &text_size);
+							int text_height_when_rotated = text_size.cx; // Width becomes height when rotated
+							int text_width_when_rotated = text_size.cy;	 // Height becomes width when rotated
+
+							// Calculate fixed position within the actual frame bounds
+							// Ensure the text (which has width when rotated) stays within the frame
+							int x_in_frame;
+							if (num_events == 1)
+							{
+								x_in_frame = frame_left + frame_px_width / 2;
+							}
+							else
+							{
+								// Calculate position and constrain to prevent overflow
+								// Reserve space for the text width on the right side
+								int usable_width = frame_px_width - text_width_when_rotated;
+								if (usable_width < 1)
+									usable_width = 1;
+								x_in_frame = frame_left + (int)(usable_width * j / (num_events - 1));
+							}
+
+							// Ensure x_in_frame stays within frame bounds, accounting for text width
+							x_in_frame =
+								std::max(frame_left, std::min(x_in_frame, frame_right - text_width_when_rotated));
+
+							// Only draw if position is visible
+							if (x_in_frame < visible_left || x_in_frame > visible_right)
+								continue;
+
+							// Calculate text position, ensuring it stays within bounds
+							// Text is rotated 90° CCW, so it extends upward from text_y
+							int text_y = axB - 5;
+
+							// Clamp text to stay within the events section
+							if (text_height_when_rotated > available_height)
+							{
+								// Text is too long, draw from top with available space
+								text_y = axT + available_height;
+							}
+							else
+							{
+								// Ensure text doesn't extend above axT
+								if (text_y - text_height_when_rotated < axT)
+									text_y = axT + text_height_when_rotated;
+							}
+
+							// Check for overlaps with previous labels and adjust x position if needed
+							bool overlap = false;
+							for (int used_x : used_positions)
+							{
+								if (std::abs(x_in_frame - used_x) < text_width_when_rotated + 2)
+								{
+									overlap = true;
+									break;
+								}
+							}
+
+							// If there's overlap, try to shift slightly within frame bounds
+							if (overlap && num_events > 1)
+							{
+								int offset = text_width_when_rotated + 2;
+								int new_x = x_in_frame + offset;
+								// Ensure new position doesn't overflow frame bounds
+								if (new_x + text_width_when_rotated <= frame_right && new_x <= visible_right)
+									x_in_frame = new_x;
+							}
+
+							used_positions.push_back(x_in_frame);
+
+							TextOutW(hdc, x_in_frame, text_y, wname.c_str(), (int)wname.size());
+						}
+					}
+					else
+					{
+						// Draw dots only when text cannot be shown, stacked vertically
+						int dot_radius = 3;
+						int dot_spacing = 8; // Vertical spacing between dots
+						int dot_start_y = axT + 5;
+
+						for (size_t j = 0; j < evs.size(); ++j)
+						{
+							const auto& e = evs[j];
+							int			event_color_r = (int)(e.color.x * 255);
+							int			event_color_g = (int)(e.color.y * 255);
+							int			event_color_b = (int)(e.color.z * 255);
+
+							// Draw dot at frame center, stacked vertically for multiple events
+							int dot_x = center_x;
+							int dot_y = dot_start_y + (int)j * dot_spacing;
+
+							HBRUSH	brDot = CreateSolidBrush(RGB(event_color_r, event_color_g, event_color_b));
+							HGDIOBJ oldBrush = SelectObject(hdc, brDot);
+							HPEN	penDot = CreatePen(PS_SOLID, 1, RGB(event_color_r, event_color_g, event_color_b));
+							HGDIOBJ oldPenDot = SelectObject(hdc, penDot);
+							Ellipse(
+								hdc, dot_x - dot_radius, dot_y - dot_radius, dot_x + dot_radius, dot_y + dot_radius);
+							SelectObject(hdc, oldPenDot);
+							SelectObject(hdc, oldBrush);
+							DeleteObject(penDot);
+							DeleteObject(brDot);
+						}
+					}
+
+					SelectObject(hdc, oldFont);
+					DeleteObject(hRotatedFont);
+				}
+
+				// Restore original clipping region for events section
+				DeleteObject(clipR_event_labels);
+				SelectClipRgn(hdc, clipR_events);
+
+				SetTextColor(hdc, RGB(255, 255, 255));
+				bottom_y += events_h + 50;
+
+				// Restore previous viewport and clip
+				SetViewportOrgEx(hdc, oldOrgEv.x, oldOrgEv.y, nullptr);
+				DeleteObject(clipR_events);
+				SelectClipRgn(hdc, NULL);
+			}
 			// Phase B1: reopen viewport and draw unpinned numeric + categorical
-			clipR = CreateRectRgn(left_w - label_gutter, 0, W - sb_w, H - sb_h);
-			SelectClipRgn(hdc, clipR);
 			SetViewportOrgEx(hdc, left_w, -scroll_pos, &oldOrg);
+			clipR = CreateRectRgn(left_w, 0, W - sb_w, H - sb_h);
+			SelectClipRgn(hdc, clipR);
 			pen = CreatePen(PS_SOLID, 1, RGB(220, 220, 220));
 			oldPen = SelectObject(hdc, pen);
 			Gdiplus::Graphics gr2(hdc);
@@ -3499,12 +5072,47 @@ namespace Telemetry
 				const auto& vals = plot_data[key];
 				if (vals.empty())
 					continue;
+				// Get or set custom height for this numeric timeline graph
+				int current_graph_h = timeline_numeric_height.count(key) ? timeline_numeric_height[key] : graph_h;
+				if (!timeline_numeric_height.count(key)) timeline_numeric_height[key] = current_graph_h;
+				// Skip if completely off-screen
+				int item_top = bottom_y - scroll_pos;
+				int item_bottom = bottom_y + current_graph_h + 50 - scroll_pos;
+				if (item_bottom < 0 || item_top > H - sb_h)
+				{
+					bottom_y += current_graph_h + 50;
+					continue;
+				}
 				double mn = *std::min_element(vals.begin(), vals.end()),
 					mx = *std::max_element(vals.begin(), vals.end());
 				if (mn == mx)
 				{
 					mn -= 1;
 					mx += 1;
+				}
+				// Selection overlay (white) aligned to full frame rectangles
+				int sel_sx = -1, sel_ex = -1, sel_axT = bottom_y + 30, sel_axB = bottom_y + current_graph_h;
+				int frame_px_sel = std::max(1,
+					(int)std::round(((double)(g_right - g_left)) / (double)std::max<size_t>(1, (n > 1 ? n - 1 : 1))
+						/ std::max(1e-9, view_frac)));
+				if (HasSelection())
+				{
+					size_t sIdx = 0, eIdx = 0;
+					GetSelectionRange(sIdx, eIdx);
+					double sxf = (n > 1) ? (double)sIdx / (double)(n - 1) : 0.0;
+					double exf = (n > 1) ? (double)eIdx / (double)(n - 1) : 0.0;
+					double snx = (sxf - start_frac) / view_frac;
+					double enx = (exf - start_frac) / view_frac;
+					int center_sx = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, snx)));
+					int center_ex = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, enx)));
+					int left_start = center_sx - frame_px_sel / 2;
+					int right_end = center_ex + frame_px_sel / 2;
+					if (right_end < left_start)
+						std::swap(right_end, left_start);
+					left_start = std::max(g_left, left_start);
+					right_end = std::min(g_right, right_end);
+					sel_sx = left_start;
+					sel_ex = right_end;
 				}
 				int labelX = 5;
 				TextOutA(hdc, labelX, bottom_y, key.c_str(), (int)key.size());
@@ -3538,44 +5146,133 @@ namespace Telemetry
 				}
 				RECT lrc{ left_w + labelX, bottom_y - scroll_pos, left_w + labelX + sz.cx, bottom_y - scroll_pos + 16 };
 				label_hits.push_back(LabelHit{ lrc, key, LabelHit::Numeric });
-				int axT = bottom_y + 30, axB = bottom_y + graph_h;
-				MoveToEx(hdc, g_left, axB, NULL);
-				LineTo(hdc, g_right, axB);
-				MoveToEx(hdc, g_left, axT, NULL);
-				LineTo(hdc, g_left, axB);
-				bool first = true;
-				for (size_t i = 0; i < vals.size(); ++i)
+				int axT = bottom_y + 30, axB = bottom_y + current_graph_h;
+				// Background fill (timeline background)
 				{
-					double xf = n > 1 ? (double)i / (n - 1) : 0.5;
-					double nx = (xf - start_frac) / view_frac;
-					if (nx < 0 || nx > 1)
-						continue;
-					int	   x = g_left + (int)((g_right - g_left) * nx);
-					double yf = (vals[i] - mn) / (mx - mn);
-					int	   y = axB - (int)((axB - axT) * yf);
-					if (first)
-					{
-						MoveToEx(hdc, x, y, NULL);
-						first = false;
-					}
-					else
-						LineTo(hdc, x, y);
+					RECT bg{ g_left, axT, g_right, axB };
+					HBRUSH br = CreateSolidBrush(RGB(17, 17, 17));
+					FillRect(hdc, &bg, br);
+					DeleteObject(br);
 				}
+				// Very faint frame boundary lines if frame width > 1px
+				if (frame_px_sel > 1)
+				{
+					int start_idx = (int)std::floor(start_frac * (n > 1 ? n - 1 : 0));
+					int end_idx = (int)std::ceil((start_frac + view_frac) * (n > 1 ? n - 1 : 0));
+					start_idx = std::max(0, start_idx);
+					end_idx = std::min((int)n - 1, end_idx);
+					HPEN penFaint = CreatePen(PS_SOLID, 1, RGB(35, 35, 35));
+					HGDIOBJ oldPF = SelectObject(hdc, penFaint);
+					for (int i = start_idx; i <= end_idx; ++i)
+					{
+						double xf = n > 1 ? (double)i / (n - 1) : 0.5;
+						double nx = (xf - start_frac) / std::max(1e-9, view_frac);
+						if (nx < 0 || nx > 1) continue;
+						int center_x = g_left + (int)((g_right - g_left) * nx);
+						int frame_start_x = std::max(g_left, center_x - frame_px_sel / 2);
+						MoveToEx(hdc, frame_start_x, axT, NULL);
+						LineTo(hdc, frame_start_x, axB);
+					}
+					SelectObject(hdc, oldPF);
+					DeleteObject(penFaint);
+				}
+				// Selection overlay (white) above background, below red indicator & plot lines
+				if (HasSelection() && sel_sx >= 0 && sel_ex > sel_sx)
+				{
+					int saved3 = SaveDC(hdc);
+					Gdiplus::Graphics go3(hdc);
+					Gdiplus::SolidBrush sbr(Gdiplus::Color(255, 255, 255, 255));
+					go3.FillRectangle(&sbr, sel_sx, sel_axT, sel_ex - sel_sx, sel_axB - sel_axT);
+					RestoreDC(hdc, saved3);
+					SetViewportOrgEx(hdc, left_w, -scroll_pos, nullptr);
+					HRGN rgn_restore3 = CreateRectRgn(left_w, 0, W - sb_w, H - sb_h);
+					SelectClipRgn(hdc, rgn_restore3);
+					DeleteObject(rgn_restore3);
+				}
+				// Red current frame indicator aligned to frame rectangle
 				double curf = n > 1 ? (double)current / (n - 1) : 0.5;
 				double ncur = (curf - start_frac) / view_frac;
 				if (ncur >= 0 && ncur <= 1)
 				{
-					int	   cx = g_left + (int)((g_right - g_left) * ncur);
-					int	   frame_px = std::max(1,
-						(int)std::round(((double)(g_right - g_left)) / (double)std::max<size_t>(1, (n > 1 ? n - 1 : 1))
-							/ std::max(1e-9, view_frac)));
-					int	   rx0 = std::max(g_left, cx - frame_px / 2);
-					int	   rx1 = std::min(g_right, rx0 + frame_px);
-					RECT   r{ rx0, axT, rx1, axB };
+					int center_cx = g_left + (int)((g_right - g_left) * ncur);
+					int frame_px = frame_px_sel;
+					int rx0 = center_cx - frame_px / 2;
+					int rx1 = rx0 + frame_px;
+					rx0 = std::max(g_left, rx0);
+					rx1 = std::min(g_right, rx1);
+					RECT r{ rx0, axT, rx1, axB };
 					HBRUSH hb = CreateSolidBrush(RGB(240, 60, 60));
 					FillRect(hdc, &r, hb);
 					DeleteObject(hb);
 				}
+				// Axis lines (under plot lines)
+				MoveToEx(hdc, g_left, axB, NULL);
+				LineTo(hdc, g_right, axB);
+				MoveToEx(hdc, g_left, axT, NULL);
+				LineTo(hdc, g_left, axB);
+				HPEN penDefault = CreatePen(PS_SOLID, 1, RGB(220, 220, 220));
+				HPEN penBlack = CreatePen(PS_SOLID, 1, RGB(0, 0, 0));
+				size_t i = 0;
+				while (i < vals.size())
+				{
+					// Find the end of the segment where value stays the same
+					size_t i_end = i;
+					while (i_end + 1 < vals.size() && vals[i_end + 1] == vals[i])
+						++i_end;
+
+					// Draw horizontal line from i to i_end (optimized segment)
+					double xf0 = n > 1 ? (double)i / (n - 1) : 0.5;
+					double xf1 = n > 1 ? (double)i_end / (n - 1) : 0.5;
+					double nx0 = (xf0 - start_frac) / view_frac;
+					double nx1 = (xf1 - start_frac) / view_frac;
+
+					if (!(nx1 < 0 || nx0 > 1))
+					{
+						int	   x0 = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, nx0)));
+						int	   x1 = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, nx1)));
+						double yf0 = (vals[i] - mn) / (mx - mn);
+						int	   y0 = axB - (int)((axB - axT) * yf0);
+						double yf1 = (vals[i_end] - mn) / (mx - mn);
+						int	   y1 = axB - (int)((axB - axT) * yf1);
+						bool inSel0 = HasSelection() && sel_sx >= 0 && sel_ex > sel_sx && x0 >= sel_sx && x0 <= sel_ex;
+						bool inSel1 = HasSelection() && sel_sx >= 0 && sel_ex > sel_sx && x1 >= sel_sx && x1 <= sel_ex;
+						HGDIOBJ oldPenSeg = SelectObject(hdc, (inSel0 && inSel1) ? penBlack : penDefault);
+						MoveToEx(hdc, x0, y0, NULL);
+						LineTo(hdc, x1, y1);
+						SelectObject(hdc, oldPenSeg);
+					}
+
+					// Draw connecting line to next segment if it exists
+					if (i_end + 1 < vals.size())
+					{
+						double xf_end = n > 1 ? (double)i_end / (n - 1) : 0.5;
+						double xf_next = n > 1 ? (double)(i_end + 1) / (n - 1) : 0.5;
+						double nx_end = (xf_end - start_frac) / view_frac;
+						double nx_next = (xf_next - start_frac) / view_frac;
+
+						if (!(nx_next < 0 || nx_end > 1))
+						{
+							int	   x_end = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, nx_end)));
+							int	   x_next = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, nx_next)));
+							double yf_end = (vals[i_end] - mn) / (mx - mn);
+							int	   y_end = axB - (int)((axB - axT) * yf_end);
+							double yf_next = (vals[i_end + 1] - mn) / (mx - mn);
+							int	   y_next = axB - (int)((axB - axT) * yf_next);
+							bool   inSel_end =
+								HasSelection() && sel_sx >= 0 && sel_ex > sel_sx && x_end >= sel_sx && x_end <= sel_ex;
+							bool inSel_next = HasSelection() && sel_sx >= 0 && sel_ex > sel_sx && x_next >= sel_sx
+								&& x_next <= sel_ex;
+							HGDIOBJ oldPenConn = SelectObject(hdc, (inSel_end && inSel_next) ? penBlack : penDefault);
+							MoveToEx(hdc, x_end, y_end, NULL);
+							LineTo(hdc, x_next, y_next);
+							SelectObject(hdc, oldPenConn);
+						}
+					}
+
+					i = i_end + 1;
+				}
+				DeleteObject(penDefault);
+				DeleteObject(penBlack);
 				// Edge range labels
 				std::ostringstream mnS;
 				mnS.setf(std::ios::fixed);
@@ -3595,7 +5292,12 @@ namespace Telemetry
 				SIZE sRSZ{};
 				GetTextExtentPoint32A(hdc, sR.c_str(), (int)sR.size(), &sRSZ);
 				TextOutA(hdc, g_right - sRSZ.cx, axB + 2, sR.c_str(), (int)sR.size());
-				bottom_y += graph_h + 50; // extra spacing to avoid overlap and keep labels clear
+				// Add resize hit strip at bottom edge (unpinned numeric timeline graph)
+				{
+					RECT rsz{ left_w + g_left, axB - 4 - scroll_pos, left_w + g_right, axB - scroll_pos };
+					resize_hits.push_back(ResizeHit{ rsz, key, false, false, true, false });
+				}
+				bottom_y += current_graph_h + 50; // extra spacing to avoid overlap and keep labels clear
 			}
 			// Categorical unpinned
 			for (const auto& key : cat_keys)
@@ -3607,7 +5309,97 @@ namespace Telemetry
 				const auto& vals = cat_data[key];
 				if (vals.empty())
 					continue;
-				int axT = bottom_y + 20, axB = bottom_y + graph_h;
+				// Get or set custom height for this categorical timeline graph
+				int current_graph_h_cat = timeline_categorical_height.count(key) ? timeline_categorical_height[key] : graph_h;
+				if (!timeline_categorical_height.count(key)) timeline_categorical_height[key] = current_graph_h_cat;
+				// Skip if completely off-screen
+				int item_top = bottom_y - scroll_pos;
+				int item_bottom = bottom_y + current_graph_h_cat + 50 - scroll_pos;
+				if (item_bottom < 0 || item_top > H - sb_h)
+				{
+					bottom_y += current_graph_h_cat + 50;
+					continue;
+				}
+				int axT = bottom_y + 20, axB = bottom_y + current_graph_h_cat;
+				// Background (timeline background)
+				{
+					RECT bg{ g_left, axT, g_right, axB };
+					HBRUSH br = CreateSolidBrush(RGB(17, 17, 17));
+					FillRect(hdc, &bg, br);
+					DeleteObject(br);
+				}
+				// Compute frame pixel width then faint frame boundary lines (unpinned categorical)
+				int frame_px_cat = std::max(1,
+					(int)std::round(((double)(g_right - g_left)) / (double)std::max<size_t>(1, (n > 1 ? n - 1 : 1))
+						/ std::max(1e-9, view_frac)));
+				if (frame_px_cat > 1)
+				{
+					int start_idx = (int)std::floor(start_frac * (n > 1 ? n - 1 : 0));
+					int end_idx = (int)std::ceil((start_frac + view_frac) * (n > 1 ? n - 1 : 0));
+					start_idx = std::max(0, start_idx);
+					end_idx = std::min((int)n - 1, end_idx);
+					HPEN penFaint = CreatePen(PS_SOLID, 1, RGB(35, 35, 35));
+					HGDIOBJ oldPF = SelectObject(hdc, penFaint);
+					for (int i = start_idx; i <= end_idx; ++i)
+					{
+						double xf = n > 1 ? (double)i / (n - 1) : 0.5;
+						double nx = (xf - start_frac) / std::max(1e-9, view_frac);
+						if (nx < 0 || nx > 1) continue;
+						int center_x = g_left + (int)((g_right - g_left) * nx);
+						int frame_start_x = std::max(g_left, center_x - frame_px_cat / 2);
+						MoveToEx(hdc, frame_start_x, axT, NULL);
+						LineTo(hdc, frame_start_x, axB);
+					}
+					SelectObject(hdc, oldPF);
+					DeleteObject(penFaint);
+				}
+				// Selection overlay (white) above background aligned to frame rectangles
+				int sel_sx = -1, sel_ex = -1;
+				if (HasSelection())
+				{
+					size_t sIdx = 0, eIdx = 0;
+					GetSelectionRange(sIdx, eIdx);
+					double sxf = (n > 1) ? (double)sIdx / (double)(n - 1) : 0.0;
+					double exf = (n > 1) ? (double)eIdx / (double)(n - 1) : 0.0;
+					double snx = (sxf - start_frac) / view_frac;
+					double enx = (exf - start_frac) / view_frac;
+					int center_sx = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, snx)));
+					int center_ex = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, enx)));
+					int left_start = center_sx - frame_px_cat / 2;
+					int right_end = center_ex + frame_px_cat / 2;
+					if (right_end < left_start)
+						std::swap(right_end, left_start);
+					left_start = std::max(g_left, left_start);
+					right_end = std::min(g_right, right_end);
+					sel_sx = left_start;
+					sel_ex = right_end;
+					int saved4 = SaveDC(hdc);
+					Gdiplus::Graphics go4(hdc);
+					Gdiplus::SolidBrush sbr(Gdiplus::Color(255, 255, 255, 255));
+					go4.FillRectangle(&sbr, sel_sx, axT, sel_ex - sel_sx, axB - axT);
+					RestoreDC(hdc, saved4);
+					SetViewportOrgEx(hdc, left_w, -scroll_pos, nullptr);
+					HRGN rgn_restore4 = CreateRectRgn(left_w, 0, W - sb_w, H - sb_h);
+					SelectClipRgn(hdc, rgn_restore4);
+					DeleteObject(rgn_restore4);
+				}
+				// Red current frame indicator aligned to frame rectangle
+				double curf_cat_u = n > 1 ? (double)current / (n - 1) : 0.5;
+				double ncur_cat_u = (curf_cat_u - start_frac) / view_frac;
+				if (ncur_cat_u >= 0 && ncur_cat_u <= 1)
+				{
+					int center_cx = g_left + (int)((g_right - g_left) * ncur_cat_u);
+					int frame_px = frame_px_cat;
+					int rx0 = center_cx - frame_px / 2;
+					int rx1 = rx0 + frame_px;
+					rx0 = std::max(g_left, rx0);
+					rx1 = std::min(g_right, rx1);
+					RECT r{ rx0, axT, rx1, axB };
+					HBRUSH hb = CreateSolidBrush(RGB(240, 60, 60));
+					FillRect(hdc, &r, hb);
+					DeleteObject(hb);
+				}
+				// Axis baseline (plot layer)
 				MoveToEx(hdc, g_left, axB, NULL);
 				LineTo(hdc, g_right, axB);
 				int labelX = 5;
@@ -3647,7 +5439,7 @@ namespace Telemetry
 					COLORREF oldC = GetTextColor(hdc);
 					if (i == curIdx)
 						SetTextColor(hdc, RGB(100, 200, 255));
-					TextOutA(hdc, -label_gutter + 5, y - 8, levels[i].c_str(), (int)levels[i].size());
+					TextOutA(hdc, g_left + 2, y - 8, levels[i].c_str(), (int)levels[i].size());
 					SetTextColor(hdc, oldC);
 				}
 				RECT lrc{ left_w + labelX, bottom_y - scroll_pos, left_w + labelX + szK.cx,
@@ -3657,16 +5449,23 @@ namespace Telemetry
 					int id = idx.count(v) ? idx[v] : 0;
 					return axT + (int)((id + 0.5) * step);
 					};
+				HPEN penDefaultCat = CreatePen(PS_SOLID, 1, RGB(220, 220, 220));
+				HPEN penBlackCat = CreatePen(PS_SOLID, 1, RGB(0, 0, 0));
 				for (size_t i = 0; i + 1 < vals.size(); ++i)
 				{
-					double xf0 = n > 1 ? (double)i / (n - 1) : 0.5, xf1 = n > 1 ? (double)(i + 1) / (n - 1) : 0.5;
-					double nx0 = (xf0 - start_frac) / view_frac, nx1 = (xf1 - start_frac) / view_frac;
+					double xf0 = n > 1 ? (double)i / (n - 1) : 0.5;
+					double xf1 = n > 1 ? (double)(i + 1) / (n - 1) : 0.5;
+					double nx0 = (xf0 - start_frac) / view_frac;
+					double nx1 = (xf1 - start_frac) / view_frac;
 					if (nx1 < 0 || nx0 > 1)
 						continue;
-					int x0 = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, nx0)));
-					int x1 = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, nx1)));
-					int y0 = y_for(vals[i]);
-					int y1 = y_for(vals[i + 1]);
+					int		x0 = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, nx0)));
+					int		x1 = g_left + (int)((g_right - g_left) * std::max(0.0, std::min(1.0, nx1)));
+					int		y0 = y_for(vals[i]);
+					int		y1 = y_for(vals[i + 1]);
+					bool	inSel0 = HasSelection() && sel_sx >= 0 && sel_ex > sel_sx && x0 >= sel_sx && x0 <= sel_ex;
+					bool	inSel1 = HasSelection() && sel_sx >= 0 && sel_ex > sel_sx && x1 >= sel_sx && x1 <= sel_ex;
+					HGDIOBJ oldPenSeg = SelectObject(hdc, (inSel0 && inSel1) ? penBlackCat : penDefaultCat);
 					MoveToEx(hdc, x0, y0, NULL);
 					LineTo(hdc, x1, y0);
 					if (y1 != y0 && nx1 >= 0 && nx1 <= 1)
@@ -3674,23 +5473,16 @@ namespace Telemetry
 						MoveToEx(hdc, x1, y0, NULL);
 						LineTo(hdc, x1, y1);
 					}
+					SelectObject(hdc, oldPenSeg);
 				}
-				double curf = n > 1 ? (double)current / (n - 1) : 0.5;
-				double ncur = (curf - start_frac) / view_frac;
-				if (ncur >= 0 && ncur <= 1)
+				DeleteObject(penDefaultCat);
+				DeleteObject(penBlackCat);
+				// Add resize hit strip at bottom edge (unpinned categorical timeline graph)
 				{
-					int	   cx = g_left + (int)((g_right - g_left) * ncur);
-					int	   frame_px = std::max(1,
-						(int)std::round(((double)(g_right - g_left)) / (double)std::max<size_t>(1, (n > 1 ? n - 1 : 1))
-							/ std::max(1e-9, view_frac)));
-					int	   rx0 = std::max(g_left, cx - frame_px / 2);
-					int	   rx1 = std::min(g_right, rx0 + frame_px);
-					RECT   r{ rx0, axT, rx1, axB };
-					HBRUSH hb = CreateSolidBrush(RGB(240, 60, 60));
-					FillRect(hdc, &r, hb);
-					DeleteObject(hb);
+					RECT rsz{ left_w + g_left, axB - 4 - scroll_pos, left_w + g_right, axB - scroll_pos };
+					resize_hits.push_back(ResizeHit{ rsz, key, false, false, false, true });
 				}
-				bottom_y += graph_h + 40;
+				bottom_y += current_graph_h_cat + 40;
 			}
 			// Tear down viewport again
 			SelectObject(hdc, oldPen);
@@ -3704,7 +5496,8 @@ namespace Telemetry
 				if (pinned_keys.count(key) != 0)
 					continue;
 				auto& vec = point2d_data[key];
-				int	  ph = graph_h * 2;
+				int	  ph = panel2d_height.count(key) ? panel2d_height[key] : (graph_h * 2);
+				if (!panel2d_height.count(key)) panel2d_height[key] = ph;
 				int	  size = std::min(g_right - g_left, ph - 20);
 				int	  margin = 10;
 				int	  cx = g_left + (g_right - g_left - size) / 2;
@@ -3721,9 +5514,36 @@ namespace Telemetry
 						continue;
 					}
 				}
+				// Skip if completely off-screen
+				int item_top = bottom_y - scroll_pos;
+				int item_bottom = bottom_y + ph + 40 - scroll_pos;
+				if (item_bottom < 0 || item_top > H - sb_h)
+				{
+					bottom_y += ph + 40;
+					continue;
+				}
 				HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
 				HPEN	axP = CreatePen(PS_SOLID, 1, RGB(200, 200, 200));
 				HGDIOBJ op = SelectObject(hdc, axP);
+				// Background fill for 2D panel (unpinned)
+				{
+					RECT   panel{ left_w + cx, cy - scroll_pos, left_w + cx + size, cy + size - scroll_pos };
+					HBRUSH br = CreateSolidBrush(RGB(17, 17, 17));
+					FillRect(hdc, &panel, br);
+					DeleteObject(br);
+				}
+				// Resize strip for unpinned 2D
+				{
+					RECT rsz{ left_w + cx, cy + size - scroll_pos - 4, left_w + cx + size, cy + size - scroll_pos };
+					resize_hits.push_back(ResizeHit{ rsz, key, false, false });
+				}
+				// Spatial panel hit area for unpinned 2D
+				{
+					int axL = left_w + cx + margin, axT = cy - scroll_pos + margin;
+					int drawableSize = size - 2 * margin;
+					RECT spatialRc{ axL, axT, axL + drawableSize, axT + drawableSize };
+					spatial_hits.push_back(SpatialHit{ spatialRc, key, false, size, margin });
+				}
 				Rectangle(hdc, left_w + cx, cy - scroll_pos, left_w + cx + size, cy + size - scroll_pos);
 				int axL = left_w + cx + margin, axR = left_w + cx + size - margin, axT = cy - scroll_pos + margin,
 					axB = cy - scroll_pos + size - margin;
@@ -3752,7 +5572,7 @@ namespace Telemetry
 					const auto& pcur = vec[std::min(current, vec.size() - 1)];
 					std::ostringstream oss;
 					oss.setf(std::ios::fixed);
-					oss << std::setprecision(3) << "  (" << pcur.X << ", " << pcur.Y << ")";
+					oss << std::setprecision(3) << "  (" << pcur.x << ", " << pcur.y << ")";
 					auto	 s = oss.str();
 					COLORREF oldC = GetTextColor(hdc);
 					SetTextColor(hdc, RGB(100, 200, 255));
@@ -3764,6 +5584,8 @@ namespace Telemetry
 				{
 					auto rf = range2d[key];
 					auto pcur = vec[std::min(current, vec.size() - 1)];
+					auto& ctr = panel2d_center[key];
+					if (panel2d_center.find(key) == panel2d_center.end()) ctr = Vec2f{ pcur.x, pcur.y };
 					auto make_window = [&](float center, float fmin, float fmax) {
 						float w = (fmax - fmin) / (float)std::max(1.0, spatial_zoom);
 						if (w < 1e-4f)
@@ -3782,8 +5604,8 @@ namespace Telemetry
 						}
 						return std::pair<float, float>(mn, mx);
 						};
-					auto			   wx = make_window(pcur.X, rf.minx, rf.maxx);
-					auto			   wy = make_window(pcur.Y, rf.miny, rf.maxy);
+					auto		   wx = make_window(ctr.x, rf.minx, rf.maxx);
+					auto		   wy = make_window(ctr.y, rf.miny, rf.maxy);
 					std::ostringstream xminS;
 					xminS.setf(std::ios::fixed);
 					xminS << std::setprecision(2) << wx.first;
@@ -3819,33 +5641,46 @@ namespace Telemetry
 					size_t start = (c > 50 ? c - 50 : 0);
 					size_t end = std::min(npts - 1, c + 50);
 					size_t span = (end >= start ? (end - start) : 0);
+					std::vector<Gdiplus::PointF> linePts; linePts.reserve(end - start + 1);
 					for (size_t i = start; i <= end; ++i)
 					{
 						const auto& p = vec[i];
-						if (p.X < wx.first || p.X > wx.second || p.Y < wy.first || p.Y > wy.second)
+						if (p.x < wx.first || p.x > wx.second || p.y < wy.first || p.y > wy.second)
 							continue;
-						float  nx = (p.X - wx.first) / std::max(0.0001f, (wx.second - wx.first));
-						float  ny = (p.Y - wy.first) / std::max(0.0001f, (wy.second - wy.first));
-						int	   px = cx + margin + (int)((size - 2 * margin) * nx);
-						int	   py = cy + (size - margin) - (int)((size - 2 * margin) * ny);
+						float nx = (p.x - wx.first) / std::max(0.0001f, (wx.second - wx.first));
+						float ny = (p.y - wy.first) / std::max(0.0001f, (wy.second - wy.first));
+						int px = cx + margin + (int)((size - 2 * margin) * nx);
+						int py = cy + (size - margin) - (int)((size - 2 * margin) * ny);
+						linePts.emplace_back((Gdiplus::REAL)(left_w + px), (Gdiplus::REAL)(py - scroll_pos));
+					}
+					if (linePts.size() >= 2)
+					{
+						Gdiplus::Pen penLines(Gdiplus::Color(120, 140, 140, 140), 1.0f);
+						for (size_t i = 1; i < linePts.size(); ++i)
+							g.DrawLine(&penLines, linePts[i - 1], linePts[i]);
+					}
+					for (size_t i = start; i <= end; ++i)
+					{
+						const auto& p = vec[i];
+						if (p.x < wx.first || p.x > wx.second || p.y < wy.first || p.y > wy.second)
+							continue;
+						float nx = (p.x - wx.first) / std::max(0.0001f, (wx.second - wx.first));
+						float ny = (p.y - wy.first) / std::max(0.0001f, (wy.second - wy.first));
+						int px = cx + margin + (int)((size - 2 * margin) * nx);
+						int py = cy + (size - margin) - (int)((size - 2 * margin) * ny);
 						size_t dist = (i > c ? i - c : c - i);
 						double normDist = (span > 0) ? (double)dist / (double)span : 0.0;
-						int	   alpha = (i == c) ? 255 : (int)(40 + 215.0 * std::max(0.0, 1.0 - normDist));
-						if (alpha > 255)
-							alpha = 255;
-						if (alpha < 20)
-							alpha = 20;
+						int alpha = (i == c) ? 255 : (int)(40 + 215.0 * std::max(0.0, 1.0 - normDist));
+						alpha = std::clamp(alpha, 20, 255);
 						if (i == c)
 						{
 							Gdiplus::SolidBrush cur(Gdiplus::Color(255, 240, 60, 60));
-							g.FillEllipse(&cur, (Gdiplus::REAL)(left_w + px - 5), (Gdiplus::REAL)(py - scroll_pos - 5),
-								10.0f, 10.0f);
+							g.FillEllipse(&cur, (Gdiplus::REAL)(left_w + px - 5), (Gdiplus::REAL)(py - scroll_pos - 5), 10.0f, 10.0f);
 						}
 						else
 						{
 							Gdiplus::SolidBrush hist(Gdiplus::Color(alpha, 180, 180, 180));
-							g.FillEllipse(&hist, (Gdiplus::REAL)(left_w + px - 2), (Gdiplus::REAL)(py - scroll_pos - 2),
-								4.0f, 4.0f);
+							g.FillEllipse(&hist, (Gdiplus::REAL)(left_w + px - 2), (Gdiplus::REAL)(py - scroll_pos - 2), 4.0f, 4.0f);
 						}
 					}
 				}
@@ -3856,7 +5691,8 @@ namespace Telemetry
 				if (pinned_keys.count(key) != 0)
 					continue;
 				auto& vec = point3d_data[key];
-				int	  ph = graph_h * 2;
+				int	  ph = panel3d_height.count(key) ? panel3d_height[key] : (graph_h * 2);
+				if (!panel3d_height.count(key)) panel3d_height[key] = ph;
 				int	  size = std::min(g_right - g_left, ph - 20);
 				int	  margin = 10;
 				int	  cx = g_left + (g_right - g_left - size) / 2;
@@ -3873,9 +5709,36 @@ namespace Telemetry
 						continue;
 					}
 				}
+				// Skip if completely off-screen
+				int item_top = bottom_y - scroll_pos;
+				int item_bottom = bottom_y + ph + 30 - scroll_pos;
+				if (item_bottom < 0 || item_top > H - sb_h)
+				{
+					bottom_y += ph + 30;
+					continue;
+				}
 				HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
 				HPEN	boxP = CreatePen(PS_SOLID, 1, RGB(70, 70, 70));
 				HGDIOBJ op = SelectObject(hdc, boxP);
+				// Background fill for 3D panel (unpinned)
+				{
+					RECT   panel{ left_w + cx, cy - scroll_pos, left_w + cx + size, cy + size - scroll_pos };
+					HBRUSH br = CreateSolidBrush(RGB(17, 17, 17));
+					FillRect(hdc, &panel, br);
+					DeleteObject(br);
+				}
+				// Resize strip for unpinned 3D
+				{
+					RECT rsz{ left_w + cx, cy + size - scroll_pos - 4, left_w + cx + size, cy + size - scroll_pos };
+					resize_hits.push_back(ResizeHit{ rsz, key, true, false });
+				}
+				// Spatial panel hit area for unpinned 3D
+				{
+					int axL = left_w + cx + margin, axT = cy - scroll_pos + margin;
+					int drawableSize = size - 2 * margin;
+					RECT spatialRc{ axL, axT, axL + drawableSize, axT + drawableSize };
+					spatial_hits.push_back(SpatialHit{ spatialRc, key, true, size, margin });
+				}
 				Rectangle(hdc, left_w + cx, cy - scroll_pos, left_w + cx + size, cy + size - scroll_pos);
 				auto mapIso = [&](float xn, float yn, float zn, int& ox, int& oy) {
 					double x = xn - 0.5, y = yn - 0.5, z = zn - 0.5;
@@ -3887,6 +5750,7 @@ namespace Telemetry
 					};
 				std::string base3d = key + " (3D)";
 				int			labelX3 = 5;
+				// Draw base label in the same coordinate space as other right-pane labels
 				TextOutA(hdc, left_w + labelX3, bottom_y - scroll_pos, base3d.c_str(), (int)base3d.size());
 				SIZE szk{};
 				GetTextExtentPoint32A(hdc, base3d.c_str(), (int)base3d.size(), &szk);
@@ -3895,9 +5759,10 @@ namespace Telemetry
 				const char* pinTxt3 = (pinned_keys.count(key) != 0) ? pinPinned3D : pinUnpinned3D;
 				SIZE		szPin3{};
 				GetTextExtentPoint32A(hdc, pinTxt3, (int)strlen(pinTxt3), &szPin3);
-				int pinX3_abs = left_w + labelX3 + szk.cx + 6;
-				TextOutA(hdc, pinX3_abs, bottom_y - scroll_pos, pinTxt3, (int)strlen(pinTxt3));
-				RECT prc3{ pinX3_abs, bottom_y - scroll_pos, pinX3_abs + szPin3.cx, bottom_y - scroll_pos + 16 };
+				int pinX3_abs = labelX3 + szk.cx + 6;
+				int pinDrawX = left_w + pinX3_abs;
+				TextOutA(hdc, pinDrawX, bottom_y - scroll_pos, pinTxt3, (int)strlen(pinTxt3));
+				RECT prc3{ pinDrawX, bottom_y - scroll_pos, pinDrawX + szPin3.cx, bottom_y - scroll_pos + 16 };
 				pin_hits.push_back(PinHit{ prc3, key });
 				if (!vec.empty())
 				{
@@ -3908,13 +5773,19 @@ namespace Telemetry
 					auto	 s = oss.str();
 					COLORREF oldC = GetTextColor(hdc);
 					SetTextColor(hdc, RGB(100, 200, 255));
-					int valX = pinX3_abs + szPin3.cx + 8;
+					int valX = pinDrawX + szPin3.cx + 8;
 					TextOutA(hdc, valX, bottom_y - scroll_pos, s.c_str(), (int)s.size());
 					SetTextColor(hdc, oldC);
 				}
 				if (!vec.empty())
 				{
 					auto rf = range3d[key];
+					auto& ctr3 = panel3d_center[key];
+					if (panel3d_center.find(key) == panel3d_center.end())
+					{
+						const auto& defp = vec[std::min(current, vec.size() - 1)];
+						ctr3 = Vec3f_offset{ defp.x, defp.y, defp.z };
+					}
 					auto make_window = [&](float center, float fmin, float fmax) {
 						float w = (fmax - fmin) / (float)std::max(1.0, spatial_zoom);
 						if (w < 1e-4f)
@@ -3933,11 +5804,11 @@ namespace Telemetry
 						}
 						return std::pair<float, float>(mn, mx);
 						};
-					size_t			   cidx = current;
+					size_t		   cidx = current;
 					const auto& p0 = vec[cidx];
-					auto			   wx = make_window(p0.x, rf.minx, rf.maxx);
-					auto			   wy = make_window(p0.y, rf.miny, rf.maxy);
-					auto			   wz = make_window(p0.z, rf.minz, rf.maxz);
+					auto		   wx = make_window(ctr3.x, rf.minx, rf.maxx);
+					auto		   wy = make_window(ctr3.y, rf.miny, rf.maxy);
+					auto		   wz = make_window(ctr3.z, rf.minz, rf.maxz);
 					std::ostringstream minsLine;
 					minsLine.setf(std::ios::fixed);
 					minsLine << std::setprecision(2) << "min(" << wx.first << "," << wy.first << "," << wz.first << ")";
@@ -3945,16 +5816,16 @@ namespace Telemetry
 					maxsLine.setf(std::ios::fixed);
 					maxsLine << std::setprecision(2) << "max(" << wx.second << "," << wy.second << "," << wz.second
 						<< ")";
-					int topEdge = cy - scroll_pos;
-					int bottomEdge = cy + size - scroll_pos;
-					int leftEdge = left_w + cx;
+					int topEdge = cy;
+					int bottomEdge = cy + size;
+					int leftEdge = cx;
 					TextOutA(
 						hdc, leftEdge + margin, bottomEdge + 2, minsLine.str().c_str(), (int)minsLine.str().size());
 					TextOutA(hdc, leftEdge + margin, topEdge - 16, maxsLine.str().c_str(), (int)maxsLine.str().size());
 					SIZE szkRange{};
 					GetTextExtentPoint32A(hdc, key.c_str(), (int)key.size(), &szkRange);
 					RECT lrc{ left_w + labelX3, bottom_y - scroll_pos, left_w + labelX3 + szkRange.cx,
-						bottom_y - scroll_pos + 16 };
+						bottom_y - scroll_pos + 16 }; // client coords
 					label_hits.push_back(LabelHit{ lrc, key, LabelHit::Point3D });
 					auto norm = [&](float v, const std::pair<float, float>& w) {
 						return (v - w.first) / std::max(0.0001f, (w.second - w.first));
@@ -3971,24 +5842,40 @@ namespace Telemetry
 					size_t start = (c > 50 ? c - 50 : 0);
 					size_t end = std::min(npts - 1, c + 50);
 					size_t span = (end >= start ? (end - start) : 0);
+					Gdiplus::Pen penLines3(Gdiplus::Color(120, 140, 140, 140), 1.0f);
+					bool hasPrev3 = false;
+					Gdiplus::PointF prevPt3;
 					for (size_t i = start; i <= end; ++i)
 					{
 						const auto& p = vec[i];
-						if (p.x < wx.first || p.x > wx.second || p.y < wy.first || p.y > wy.second || p.z < wz.first
-							|| p.z > wz.second)
+						if (p.x < wx.first || p.x > wx.second || p.y < wy.first || p.y > wy.second || p.z < wz.first || p.z > wz.second)
+						{
+							hasPrev3 = false;
+							continue;
+						}
+						float nx = clamp01(norm(p.x, wx));
+						float ny = clamp01(norm(p.y, wy));
+						float nz = clamp01(norm(p.z, wz));
+						int ix, iy2; mapIso(nx, ny, nz, ix, iy2);
+						Gdiplus::PointF currPt3((Gdiplus::REAL)ix, (Gdiplus::REAL)iy2);
+						if (hasPrev3)
+							g.DrawLine(&penLines3, prevPt3, currPt3);
+						prevPt3 = currPt3;
+						hasPrev3 = true;
+					}
+					for (size_t i = start; i <= end; ++i)
+					{
+						const auto& p = vec[i];
+						if (p.x < wx.first || p.x > wx.second || p.y < wy.first || p.y > wy.second || p.z < wz.first || p.z > wz.second)
 							continue;
 						float nx = clamp01(norm(p.x, wx));
 						float ny = clamp01(norm(p.y, wy));
 						float nz = clamp01(norm(p.z, wz));
-						int	  ix, iy2;
-						mapIso(nx, ny, nz, ix, iy2);
+						int ix, iy2; mapIso(nx, ny, nz, ix, iy2);
 						size_t dist = (i > c ? i - c : c - i);
-						double normDist = (span > 0) ? (double)dist / (double)span : 0.0;
-						int	   alpha = (i == c) ? 255 : (int)(40 + 215.0 * std::max(0.0, 1.0 - normDist));
-						if (alpha > 255)
-							alpha = 255;
-						if (alpha < 20)
-							alpha = 20;
+						double fadeFactor = std::max(0.0, 1.0 - (double)dist / 20.0);
+						int alpha = (i == c) ? 255 : (int)(20 + 235.0 * fadeFactor);
+						alpha = std::clamp(alpha, 20, 255);
 						if (i == c)
 						{
 							Gdiplus::SolidBrush cur(Gdiplus::Color(255, 240, 60, 60));
@@ -4111,6 +5998,15 @@ namespace Telemetry
 			// Optionally clear pin/search state if stale (leave pinned_keys so user preference persists).
 			label_hits.clear();
 			pin_hits.clear();
+			max_events_per_frame = 0;
+			max_event_name_length = 0;
+			for (const auto& fr : frames)
+			{
+				if ((int)fr.events.size() > max_events_per_frame)
+					max_events_per_frame = (int)fr.events.size();
+				for (const auto& ev : fr.events)
+					max_event_name_length = std::max(max_event_name_length, ev.name.size());
+			}
 			std::set<std::string> keys;
 			for (const auto& fr : frames)
 				for (const auto& kv : fr.tele)
@@ -4205,13 +6101,13 @@ namespace Telemetry
 					if (it != fr.p2d.end())
 					{
 						vec.push_back(it->second);
-						r.minx = std::min(r.minx, it->second.X);
-						r.maxx = std::max(r.maxx, it->second.X);
-						r.miny = std::min(r.miny, it->second.Y);
-						r.maxy = std::max(r.maxy, it->second.Y);
+						r.minx = std::min(r.minx, it->second.x);
+						r.maxx = std::max(r.maxx, it->second.x);
+						r.miny = std::min(r.miny, it->second.y);
+						r.maxy = std::max(r.maxy, it->second.y);
 					}
 					else
-						vec.push_back(Gdiplus::PointF(0, 0));
+						vec.push_back(Vec2f{ 0, 0 });
 				}
 				range2d[key] = r;
 			}
@@ -4354,7 +6250,26 @@ namespace Telemetry
 			ofn.nMaxFile = MAX_PATH;
 			ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
 			ofn.lpstrDefExt = L"tlm";
-			ofn.lpstrTitle = L"Save Telemetry";
+			ofn.lpstrTitle = L"Export Selected Range";
+			if (GetSaveFileNameW(&ofn))
+			{
+				outPath = buf;
+				return true;
+			}
+			return false;
+		}
+		bool PromptSaveRangeFile(std::wstring& outPath)
+		{
+			wchar_t		  buf[MAX_PATH] = L"telemetry_range.tlm";
+			OPENFILENAMEW ofn{};
+			ofn.lStructSize = sizeof(ofn);
+			ofn.hwndOwner = hwnd;
+			ofn.lpstrFilter = L"Telemetry Files (*.tlm)\0*.tlm\0All Files (*.*)\0*.*\0";
+			ofn.lpstrFile = buf;
+			ofn.nMaxFile = MAX_PATH;
+			ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+			ofn.lpstrDefExt = L"tlm";
+			ofn.lpstrTitle = L"Export Selected Range";
 			if (GetSaveFileNameW(&ofn))
 			{
 				outPath = buf;
